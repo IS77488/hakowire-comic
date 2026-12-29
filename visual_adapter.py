@@ -188,7 +188,7 @@ def list_providers_and_models(env: Mapping[str, str] | None = None) -> dict[str,
                 "label": "Google AI Studio Gemini Images",
                 "kind": "cloud",
                 "configured": gemini_key,
-                "models": ["gemini-2.5-flash-image", "imagen-3.0-generate-002"],
+                "models": ["gemini-nano-banana-2.1", "gemini-3.1-flash-image", "gemini-2.5-flash-image"],
                 "env_keys": ["HAKOWIRE_VISUAL_GEMINI_API_KEY", "GEMINI_API_KEY"],
             },
             {
@@ -270,7 +270,12 @@ def _gen_gemini(req: dict[str, Any], e: Mapping[str, str]) -> dict[str, Any]:
     if not api_key:
         return {"ok": False, "error_type": "not_configured", "error": "缺少 HAKOWIRE_VISUAL_GEMINI_API_KEY / GEMINI_API_KEY"}
     model = str(req.get("model") or "gemini-2.5-flash-image")
-    prompt = _compose_prompt(str(req.get("prompt") or ""), str(req.get("bubble_mode") or "canvas"))
+    raw_prompt = str(req.get("prompt") or "").strip()
+    bubble_mode = str(req.get("bubble_mode") or "canvas").strip().lower()
+    if bubble_mode == "embedded" or "no speech bubbles" in raw_prompt.lower():
+        prompt = raw_prompt
+    else:
+        prompt = f"{raw_prompt}, {_QWEN21_CANVAS_SUFFIX}" if raw_prompt else _QWEN21_CANVAS_SUFFIX
     parts_in: list[dict[str, Any]] = []
     for ref in req.get("references") or []:
         parsed = _parse_data_url(ref)
