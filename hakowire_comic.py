@@ -359,11 +359,11 @@ def resolve_novel_root(docs_dir: Path | None = None) -> Path:
     profile = _active_profile()
     if profile:
         return docs / "hakowire-workspaces" / "profiles" / profile / "novel"
-    primary = docs / "hakowire-workspaces" / "novel"
-    legacy = docs / "ink-workspaces" / "novel"
-    if not primary.exists() and legacy.exists():
-        return legacy
-    return primary
+    new_root = docs / "hakowire-workspaces"
+    legacy_root = docs / "ink-workspaces"
+    if not new_root.exists() and legacy_root.exists():
+        return legacy_root / "novel"
+    return new_root / "novel"
 
 
 def _iter_chapter_files(prose_dir: Path):
@@ -520,7 +520,7 @@ def _active_profile() -> str:
     raw = (os.environ.get("HERMES_PROFILE") or "").strip()
     if not raw or raw.lower() == "default":
         return ""
-    safe = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._-")
+    safe = re.sub(r"[^\w.-]+", "_", raw).strip("._-")
     return safe if safe and safe.lower() != "default" else ""
 
 
@@ -810,6 +810,7 @@ def rename_series(root: Path, old_series: str, new_series: str) -> dict[str, Any
         raise ValueError("原分组名称不能为空")
     new_clean = str(new_series or "").strip()[:60]
     updated = 0
+    updated_comics: list[dict[str, Any]] = []
     for item in list_comics(root):
         if str(item.get("series") or "").strip() != old_clean:
             continue
@@ -822,12 +823,32 @@ def rename_series(root: Path, old_series: str, new_series: str) -> dict[str, Any
         try:
             with _dir_lock(cdir):
                 draft = load_draft(cdir, recover_orphans=False)
+                cur_series = str(
+                    draft.get("series")
+                    or (draft.get("linked_book") if draft.get("mode") == "novel-linked" else "")
+                    or ""
+                ).strip()
+                if cur_series != old_clean:
+                    continue
                 draft["series"] = new_clean
-                save_draft(cdir, draft, expected_revision=draft["revision"])
+                saved = save_draft(cdir, draft, expected_revision=draft["revision"])
                 updated += 1
+                updated_comics.append({
+                    "id": saved["id"],
+                    "mode": saved["mode"],
+                    "linked_book": saved.get("linked_book") or "",
+                    "series": saved.get("series") or "",
+                    "revision": saved["revision"],
+                })
         except (OSError, ValueError):
             continue
-    return {"ok": True, "old_series": old_clean, "new_series": new_clean, "updated_count": updated}
+    return {
+        "ok": True,
+        "old_series": old_clean,
+        "new_series": new_clean,
+        "updated_count": updated,
+        "updated_comics": updated_comics,
+    }
 
 
 def delete_comic(root: Path, comic_id: str, *, mode: str = "standalone", book: str = "") -> dict[str, Any]:

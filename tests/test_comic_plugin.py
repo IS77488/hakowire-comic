@@ -487,3 +487,55 @@ def test_c7_visual_adapter_timeouts_http_seeds_quoting_proxy_and_posix(tmp_path,
     assert spawned_cmds and spawned_cmds[0][0] == str(py_posix)
     assert res_posix["started"] is True and res_posix["ok"] is False
 
+
+@pytest.mark.parametrize("profile_name", ["另一个", "测试-Profile", "Café-1"])
+def test_unicode_hermes_profile_parity(tmp_path, monkeypatch, profile_name):
+    cm = _load("hc_unicode_profile_t", ROOT / "hakowire_comic.py")
+    monkeypatch.delenv("HAKOWIRE_COMIC_WORKSPACES_DIR", raising=False)
+    monkeypatch.delenv("HAKOWIRE_WORKSPACES_DIR", raising=False)
+    monkeypatch.setenv("HERMES_PROFILE", profile_name)
+
+    comic_root, mode = cm.resolve_comic_root(tmp_path)
+    novel_root = cm.resolve_novel_root(tmp_path)
+    assert mode == "profile"
+    assert comic_root == tmp_path / "hakowire-comic-workspaces" / "profiles" / profile_name
+    assert novel_root == tmp_path / "hakowire-workspaces" / "profiles" / profile_name / "novel"
+
+
+def test_resolve_novel_root_coexistence_and_legacy_fallback(tmp_path, monkeypatch):
+    cm = _load("hc_novel_coexist_t", ROOT / "hakowire_comic.py")
+    monkeypatch.delenv("HAKOWIRE_WORKSPACES_DIR", raising=False)
+    monkeypatch.delenv("HERMES_PROFILE", raising=False)
+
+    # 1. Only legacy ink-workspaces exists -> falls back to ink-workspaces/novel
+    legacy_novel = tmp_path / "ink-workspaces" / "novel"
+    legacy_novel.mkdir(parents=True)
+    assert cm.resolve_novel_root(tmp_path) == legacy_novel
+
+    # 2. hakowire-workspaces exists (e.g. only profiles/scribe created, novel not yet created)
+    #    alongside legacy ink-workspaces/novel -> default profile MUST resolve to hakowire-workspaces/novel
+    (tmp_path / "hakowire-workspaces" / "profiles" / "scribe").mkdir(parents=True)
+    assert cm.resolve_novel_root(tmp_path) == tmp_path / "hakowire-workspaces" / "novel"
+
+
+def test_rename_series_returns_updated_revisions(tmp_path):
+    cm = _load("hc_rename_rev_t", ROOT / "hakowire_comic.py")
+    d1 = cm.create_comic(tmp_path, comic_id="r1", title="R1", series="OldGrp")
+    d2 = cm.create_comic(tmp_path, comic_id="r2", title="R2", series="OtherGrp")
+    assert d1["revision"] == 1 and d2["revision"] == 1
+
+    res = cm.rename_series(tmp_path, "OldGrp", "NewGrp")
+    assert res["updated_count"] == 1
+    assert res["updated_comics"] == [
+        {"id": "r1", "mode": "standalone", "linked_book": "", "series": "NewGrp", "revision": 2}
+    ]
+    # Saving with revision=2 succeeds; stale revision=1 fails
+    cdir1 = cm.comic_dir_for(tmp_path, "r1")
+    loaded = cm.load_draft(cdir1, recover_orphans=False)
+    assert loaded["revision"] == 2
+    with pytest.raises(cm.RevisionConflictError):
+        cm.save_draft(cdir1, loaded, expected_revision=1)
+    saved = cm.save_draft(cdir1, loaded, expected_revision=2)
+    assert saved["revision"] == 3
+
+

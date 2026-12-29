@@ -1123,9 +1123,32 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
       })
       const replaced = customSeries.map(s => (s === oldName ? nextName : s)).filter(Boolean)
       saveCustomSeries(replaced)
-      if (draft && String(draft.series || '').trim() === oldName) {
-        setDraft(d => (d ? { ...d, series: nextName } : d))
-      }
+      setDraft(d => {
+        if (!d) return d
+        const matched = Array.isArray(res?.updated_comics)
+          ? res.updated_comics.find(u =>
+              u?.id === d.id &&
+              (u?.mode || 'standalone') === (d.mode || 'standalone') &&
+              (u?.linked_book || '') === (d.linked_book || '')
+            )
+          : null
+        if (matched) {
+          return {
+            ...d,
+            series: matched.series !== undefined ? matched.series : nextName,
+            revision: Number(matched.revision ?? (Number(d.revision || 0) + 1))
+          }
+        }
+        if (String(d.series || '').trim() === oldName) {
+          const bumped = !Array.isArray(res?.updated_comics) && res?.updated_count !== 0
+          return {
+            ...d,
+            series: nextName,
+            revision: bumped ? Number(d.revision || 0) + 1 : d.revision
+          }
+        }
+        return d
+      })
       setRenamingSeries('')
       setRenameSeriesVal('')
       setNotice(nextName ? `已将「${oldName}」重命名为「${nextName}」（更新 ${res?.updated_count || 0} 项）` : `已解散分组「${oldName}」`)

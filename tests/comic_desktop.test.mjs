@@ -620,3 +620,114 @@ test('C5: 指针捕获/cancel、fitBubbleToText 使用实际面板尺寸、图�
 
   app.dispose()
 })
+
+test('commitRenameSeries 同步更新已打开草稿的 revision，避免后续保存命中 409 冲突', async () => {
+  for (const includeUpdatedComics of [true, false]) {
+    let serverDraft = makeDraft({ revision: 1, series: '旧系列' })
+    const putPayloads = []
+
+    const app = mountComicStudio({
+      restHandler: async (path, opts = {}) => {
+        if (path === '/comic/list') {
+          return {
+            comics: [{
+              id: serverDraft.id,
+              title: serverDraft.title,
+              series: serverDraft.series,
+              mode: 'standalone',
+              linked_book: '',
+              layout: serverDraft.layout,
+              panel_count: 2,
+              succeeded_count: 0
+            }]
+          }
+        }
+        if (path === '/comic/providers') {
+          return { providers: [{ id: 'mock', label: 'Mock', configured: true, models: ['mock-png-v1'] }] }
+        }
+        if (path.startsWith('/comic/draft?')) {
+          return { ok: true, draft: structuredClone(serverDraft) }
+        }
+        if (path === '/comic/series/rename' && opts.method === 'POST') {
+          serverDraft = structuredClone(serverDraft)
+          serverDraft.series = opts.body.new_series
+          serverDraft.revision += 1
+          const resp = {
+            ok: true,
+            old_series: opts.body.old_series,
+            new_series: opts.body.new_series,
+            updated_count: 1
+          }
+          if (includeUpdatedComics) {
+            resp.updated_comics = [{
+              id: serverDraft.id,
+              mode: serverDraft.mode,
+              linked_book: serverDraft.linked_book,
+              series: serverDraft.series,
+              revision: serverDraft.revision
+            }]
+          }
+          return resp
+        }
+        if (path === '/comic/draft' && opts.method === 'PUT') {
+          putPayloads.push(opts.body)
+          if (Number(opts.body.expected_revision) !== serverDraft.revision) {
+            const err = new Error('版本冲突')
+            err.status = 409
+            throw err
+          }
+          serverDraft = structuredClone(opts.body.draft)
+          serverDraft.revision += 1
+          return { ok: true, draft: structuredClone(serverDraft) }
+        }
+        return {}
+      }
+    })
+
+    let tree = app.render()
+    await app.flush()
+    tree = app.render()
+
+    // Open comic and make an unsaved title edit
+    findNodes(tree, n => n.type === 'button' && n.props?.className === 'hw-comic-item')[0].props.onClick()
+    await app.flush()
+    tree = app.render()
+
+    findNodes(tree, n => n.type === 'input' && n.props?.className === 'hw-comic-title-input')[0]
+      .props.onChange({ target: { value: '重命名后未保存标题' } })
+    tree = app.render()
+
+    // Enter series rename mode and commit rename
+    findNodes(tree, n => n.type === 'button' && n.props?.className === 'hw-comic-series-rename-btn')[0].props.onClick()
+    tree = app.render()
+
+    const renameInput = findNodes(tree, n => n.type === 'input' && n.props?.placeholder === '留空则解散分组')[0]
+    assert.ok(renameInput)
+    renameInput.props.onChange({ target: { value: '新系列' } })
+    tree = app.render()
+
+    const renameBar = findNodes(tree, n => n.props?.className === 'hw-comic-inline-bar' &&
+      findNodes(n, c => c.type === 'input' && c.props?.placeholder === '留空则解散分组').length > 0)[0]
+    const renameSaveBtn = findNodes(renameBar, n => n.type === 'button' && n.props?.children === '保存')[0]
+    renameSaveBtn.props.onClick()
+    await app.flush()
+    tree = app.render()
+
+    assert.equal(findNodes(tree, n => n.props?.className === 'hw-comic-rev')[0].props.children, 'r2')
+    assert.equal(findNodes(tree, n => n.type === 'input' && n.props?.className === 'hw-comic-title-input')[0].props.value, '重命名后未保存标题')
+
+    // Subsequent manual Save must send expected_revision=2 and succeed without 409
+    const mainSaveBtn = findNodes(tree, n => n.type === 'button' && Array.isArray(n.props?.children) && n.props.children.includes('保存'))[0]
+    mainSaveBtn.props.onClick()
+    await app.flush()
+    tree = app.render()
+
+    assert.equal(putPayloads.length, 1)
+    assert.equal(putPayloads[0].expected_revision, 2)
+    assert.equal(putPayloads[0].draft.series, '新系列')
+    assert.equal(putPayloads[0].draft.title, '重命名后未保存标题')
+    assert.equal(findNodes(tree, n => n.props?.className === 'hw-comic-rev')[0].props.children, 'r3')
+
+    app.dispose()
+  }
+})
