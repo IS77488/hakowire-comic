@@ -13,6 +13,7 @@
 - **可拖拽与自适应气泡**：支持 `dialogue / narration / shout / cloud / sfx` 多种样式；直接拖拽气泡位置、拖拽紫色尾尖手柄、拖拽右下角缩放手柄，或一键点击「自适应大小」。导出 PNG 时自动剔除选中框与手柄。
 - **异步队列与断点续跑**：单格异步生成与串行「逐格生成」每 1.5s 自动轮询刷新进度，彻底避开桌面端 30s IPC 请求超时；支持暂停/继续、后端与模型记忆（不再跳回 Mock）。
 - **内置多后端视觉适配器**：默认内置零成本 `mock` 测试后端，无需任何 Key 即可完整体验排版与导出；按需可选接入本地 ComfyUI、SD WebUI、OpenAI Images 兼容接口或 Gemini Images。
+- **与 Hakowire 小说台无耦合联动（可选）**：同 profile 下自动**只读**发现小说书目与章节（`GET /comic/novel-books`），支持一键导入章节段落到分镜提示词（`POST /comic/import-from-chapter`）并点击跳回小说台（`/hakowire`），绝不写入小说目录。
 - **严谨的数据与并发模型**：以 `draft.json` 为单一事实来源（原子写入 + `revision` 乐观锁），同步生成人类可读的 `分镜.md`；重绘保留旧图资产，进程中断自动标记为 `interrupted` 且不会自动重发付费请求。
 
 ## 快速开始

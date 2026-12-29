@@ -15,7 +15,8 @@
 
 | 路径 | 权限 | 用途 |
 |---|---|---|
-| `~/Documents/hakowire-comic-workspaces/`（或 `profiles/<profile>/` / `HAKOWIRE_COMIC_WORKSPACES_DIR`） | 读 / 写 / 删除（需用户二次确认） | 漫画项目 `draft.json`、`分镜.md` 与 `assets/` 图片 |
+| `~/Documents/hakowire-comic-workspaces/`（或 `profiles/<profile>/` / `HAKOWIRE_COMIC_WORKSPACES_DIR`） | 读 / 写 / 删除（需用户二次确认） | 漫画项目 `draft.json`、`分镜.md` 与 `assets/` 图片（含联动漫画项目） |
+| `~/Documents/hakowire-workspaces/[profiles/<profile>/]novel/`（可选） | **只读** | 若用户同时安装了 Hakowire 小说工作台，仅用于列出书目/章号并在用户点击「导入」时读取章节正文生成分镜提示词，绝不写入小说目录 |
 | 用户通过 `POST /comic/open-folder` 主动打开的项目目录 | 系统文件管理器打开 | 仅限工作区内的现有漫画项目目录 |
 | 用户显式配置的 `HAKOWIRE_VISUAL_COMFYUI_DIR`（默认未配置） | 仅在 `AUTOSTART=1` 时启动 | 可选按需启动本地 ComfyUI 服务并写入 `comfyui_autostart.log` |
 

@@ -291,6 +291,34 @@ def comic_asset_upload(payload: dict = Body(...)) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/comic/novel-books")
+def comic_novel_books() -> dict[str, Any]:
+    cm = _load_comic()
+    return cm.list_novel_books()
+
+
+@router.post("/comic/import-from-chapter")
+def comic_import_from_chapter(payload: dict = Body(...)) -> dict[str, Any]:
+    cm = _load_comic()
+    comic_id = str(payload.get("comic_id") or "").strip()
+    book = str(payload.get("book") or "").strip()
+    if not comic_id or not book:
+        raise HTTPException(status_code=400, detail="缺少 comic_id 或 book")
+    try:
+        chapter = int(payload.get("chapter") or 1)
+    except (TypeError, ValueError) as exc:
+        raise HTTPException(status_code=400, detail="chapter 必须为整数") from exc
+    novel_root = cm.resolve_novel_root().resolve()
+    novel_dir = (novel_root / cm._safe_id(book)).resolve()
+    if novel_dir.parent != novel_root or not novel_dir.is_dir():
+        raise HTTPException(status_code=404, detail=f"未在小说工作区找到书目：{book}")
+    cdir = cm.comic_dir_for(_root(), comic_id)
+    try:
+        return {"ok": True, "draft": cm.import_from_chapter(cdir, novel_dir, chapter)}
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.get("/comic/asset")
 def comic_get_asset(
     comic_id: str = Query(...),

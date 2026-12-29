@@ -13,6 +13,7 @@
 - **Interactive Speech Bubbles**: supports `speech`, `narration`, `shout`, `cloud`, and `sfx` styles; drag to move, drag the tail tip, drag the bottom-right corner handle to resize, or click **Auto-fit**. Selection outlines and handles are stripped automatically during PNG export.
 - **Async Generation Queue**: non-blocking single-panel and serial batch generation with 1.5s live polling (avoids desktop 30s IPC timeouts), pause/resume, and sticky backend/model selection across panels.
 - **Built-in Stateless Visual Adapter**: ships with a zero-cost `mock` backend out of the box, plus optional ComfyUI (`anima-v1.1` & `qwen-image-2.1-turbo` workflow templates), SD WebUI, OpenAI-compatible Images, and Gemini Images.
+- **Optional Read-Only Novel Linkage**: automatically discovers books and chapters from the sibling `hakowire` novel workspace (same `HERMES_PROFILE`, strictly read-only) for one-click chapter import and jump-back navigation to `/hakowire`.
 - **Safe State Machine**: `draft.json` is the single source of truth with atomic writes and `revision` optimistic concurrency control; redraws preserve prior assets, and interrupted jobs never auto-retry paid API calls.
 
 ## Quick Start

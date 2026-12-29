@@ -11,8 +11,19 @@ function ComicWorkbench() {
   const [showSide, setShowSide] = useState(true)
   const [showInspector, setShowInspector] = useState(true)
   const [comicCtx, setComicCtx] = useState(null)
+  const [novelCatalog, setNovelCatalog] = useState([])
 
-  useEffect(() => { ensureStyle() }, [])
+  useEffect(() => {
+    ensureStyle()
+    let alive = true
+    ;(async () => {
+      try {
+        const res = await api('/comic/novel-books')
+        if (alive && Array.isArray(res?.books)) setNovelCatalog(res.books)
+      } catch { /* sibling novel workspace is optional */ }
+    })()
+    return () => { alive = false }
+  }, [])
 
   return jsxs('div', {
     className: 'ink-host',
@@ -40,6 +51,15 @@ function ComicWorkbench() {
           jsxs('div', {
             className: 'ink-pane-toggles',
             children: [
+              comicCtx?.linked_book
+                ? jsxs('button', {
+                    type: 'button',
+                    className: 'ink-pane-toggle',
+                    title: `跳回小说写作台《${comicCtx.linked_book}》`,
+                    onClick: () => host?.navigate?.('/hakowire'),
+                    children: [hakowireIcon('book', 14), '打开小说台']
+                  })
+                : null,
               jsxs('button', {
                 type: 'button',
                 className: 'ink-pane-toggle',
@@ -60,7 +80,8 @@ function ComicWorkbench() {
       }),
       jsx(ComicStudio, {
         activeBook: '',
-        books: [],
+        books: novelCatalog.map(b => b.name),
+        novelCatalog,
         onContextChange: setComicCtx,
         showSide,
         showInspector

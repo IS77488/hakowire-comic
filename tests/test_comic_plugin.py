@@ -106,3 +106,36 @@ def test_static_market_compliance_audit():
         for m in forbidden.finditer(text):
             hits.append(f"{path.relative_to(ROOT)}:{m.group(0)}")
     assert not hits, f"Forbidden static hits: {hits}"
+
+
+def test_novel_linkage_readonly_import(tmp_path, monkeypatch):
+    cm = _load("hc_novel_link_t", ROOT / "hakowire_comic.py")
+    monkeypatch.delenv("HAKOWIRE_WORKSPACES_DIR", raising=False)
+    monkeypatch.delenv("HERMES_PROFILE", raising=False)
+
+    # Create mock sibling novel workspace
+    novel_book = tmp_path / "hakowire-workspaces" / "novel" / "长夜灯"
+    prose_dir = novel_book / "正文"
+    prose_dir.mkdir(parents=True)
+    chap_file = prose_dir / "第003章.md"
+    orig_text = "# 第003章 账本\n\n凌晨一点。\n\n沈砚推开木门。\n\n橘猫跳上桌面。\n\n两人相视一笑。\n"
+    chap_file.write_text(orig_text, encoding="utf-8")
+
+    discovered = cm.list_novel_books(tmp_path)
+    assert discovered["available"] is True
+    assert discovered["books"] == [{"name": "长夜灯", "chapters": [3]}]
+
+    # Comic project always lives under comic_root/comics/<id> (never inside novel workspace)
+    comic_root = tmp_path / "hakowire-comic-workspaces"
+    created = cm.create_comic(comic_root, comic_id="ep-ch3", title="第3章四格", mode="novel-linked", linked_book="长夜灯")
+    cdir = cm.comic_dir_for(comic_root, "ep-ch3", mode="novel-linked", book="长夜灯")
+    assert cdir == comic_root / "comics" / "ep-ch3"
+    assert not (novel_book / "漫画").exists()
+
+    imported = cm.import_from_chapter(cdir, novel_book, 3)
+    assert imported["linked_chapter"] == 3
+    assert "凌晨一点" in imported["panels"][0]["prompt"]
+    assert "橘猫跳上桌面" in imported["panels"][2]["prompt"]
+    # Novel file untouched and no files written inside novel workspace
+    assert chap_file.read_text(encoding="utf-8") == orig_text
+    assert not (novel_book / "漫画").exists()

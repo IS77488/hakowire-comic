@@ -545,7 +545,7 @@ function renderComicToCanvas(canvas, draft, imagesMap, selectedPanelId = '', sel
   return geom
 }
 
-function ComicStudio({ activeBook = '', books = [], onContextChange = null, refreshTick = 0, showSide = true, showInspector = true }) {
+function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContextChange = null, refreshTick = 0, showSide = true, showInspector = true }) {
   const [comics, setComics] = useState([])
   const [providers, setProviders] = useState([])
   const [draft, setDraft] = useState(null)
@@ -572,6 +572,7 @@ function ComicStudio({ activeBook = '', books = [], onContextChange = null, refr
   const [renamingSeries, setRenamingSeries] = useState('')
   const [renameSeriesVal, setRenameSeriesVal] = useState('')
   const [movingKey, setMovingKey] = useState('')
+  const [importChapterNo, setImportChapterNo] = useState('1')
   const [zoomMode, setZoomMode] = useState('fit')
   const [batchPolling, setBatchPolling] = useState(false)
   const [pollingPanelId, setPollingPanelId] = useState('')
@@ -1156,6 +1157,24 @@ function ComicStudio({ activeBook = '', books = [], onContextChange = null, refr
     }
   }, [renameSeriesVal, customSeries, saveCustomSeries, draft, refreshList])
 
+  const importNovelChapter = useCallback(async () => {
+    if (!draft?.id || !draft?.linked_book) return
+    const ch = Math.max(1, parseInt(String(importChapterNo || '1'), 10) || 1)
+    setBusy(true); setError('')
+    try {
+      const res = await api('/comic/import-from-chapter', {
+        method: 'POST',
+        body: { comic_id: draft.id, book: draft.linked_book, chapter: ch }
+      })
+      if (res?.draft) setDraft(res.draft)
+      setNotice(`已导入《${draft.linked_book}》第 ${ch} 章分镜提示词`)
+    } catch (err) {
+      setError(errorMessage(err))
+    } finally {
+      setBusy(false)
+    }
+  }, [draft, importChapterNo])
+
   const moveComicToSeries = useCallback(async (item, nextSeries) => {
     if (!item?.id) return
     const targetSeries = String(nextSeries || '').trim().slice(0, 60)
@@ -1701,6 +1720,53 @@ function ComicStudio({ activeBook = '', books = [], onContextChange = null, refr
         className: 'hw-comic-inspector',
         hidden: !showInspector,
         children: [
+          draft?.mode === 'novel-linked' && draft?.linked_book ? jsxs('div', {
+            className: 'hw-comic-sec',
+            children: [
+              jsxs('h4', {
+                children: [
+                  '小说联动',
+                  jsx('span', { className: 'hw-comic-chip', children: draft.linked_book })
+                ]
+              }),
+              jsxs('div', {
+                className: 'hw-comic-grid2',
+                children: [
+                  (() => {
+                    const entry = (novelCatalog || []).find(b => b.name === draft.linked_book)
+                    const chs = Array.isArray(entry?.chapters) ? entry.chapters : []
+                    return chs.length
+                      ? jsx('select', {
+                          value: String(importChapterNo || chs[0]),
+                          onChange: e => setImportChapterNo(e.target.value),
+                          children: chs.map(n => jsx('option', { value: String(n), children: `第 ${n} 章` }, n))
+                        })
+                      : jsx('input', {
+                          type: 'number',
+                          min: 1,
+                          value: importChapterNo,
+                          placeholder: '章号',
+                          onChange: e => setImportChapterNo(e.target.value)
+                        })
+                  })(),
+                  jsx('button', {
+                    type: 'button',
+                    className: 'hw-comic-btn-accent',
+                    disabled: busy,
+                    onClick: () => void importNovelChapter(),
+                    children: '导入'
+                  })
+                ]
+              }),
+              jsxs('button', {
+                type: 'button',
+                className: 'hw-comic-btn-ghost',
+                style: { width: '100%' },
+                onClick: () => host?.navigate?.('/hakowire'),
+                children: [hakowireIcon('book', 13), '去小说台查看正文']
+              })
+            ]
+          }) : null,
           draft?.panels?.length ? jsxs('div', {
             className: 'hw-comic-sec',
             children: [
@@ -2039,8 +2105,19 @@ function ComicWorkbench() {
   const [showSide, setShowSide] = useState(true)
   const [showInspector, setShowInspector] = useState(true)
   const [comicCtx, setComicCtx] = useState(null)
+  const [novelCatalog, setNovelCatalog] = useState([])
 
-  useEffect(() => { ensureStyle() }, [])
+  useEffect(() => {
+    ensureStyle()
+    let alive = true
+    ;(async () => {
+      try {
+        const res = await api('/comic/novel-books')
+        if (alive && Array.isArray(res?.books)) setNovelCatalog(res.books)
+      } catch { /* sibling novel workspace is optional */ }
+    })()
+    return () => { alive = false }
+  }, [])
 
   return jsxs('div', {
     className: 'ink-host',
@@ -2068,6 +2145,15 @@ function ComicWorkbench() {
           jsxs('div', {
             className: 'ink-pane-toggles',
             children: [
+              comicCtx?.linked_book
+                ? jsxs('button', {
+                    type: 'button',
+                    className: 'ink-pane-toggle',
+                    title: `跳回小说写作台《${comicCtx.linked_book}》`,
+                    onClick: () => host?.navigate?.('/hakowire'),
+                    children: [hakowireIcon('book', 14), '打开小说台']
+                  })
+                : null,
               jsxs('button', {
                 type: 'button',
                 className: 'ink-pane-toggle',
@@ -2088,7 +2174,8 @@ function ComicWorkbench() {
       }),
       jsx(ComicStudio, {
         activeBook: '',
-        books: [],
+        books: novelCatalog.map(b => b.name),
+        novelCatalog,
         onContextChange: setComicCtx,
         showSide,
         showInspector

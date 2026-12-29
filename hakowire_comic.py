@@ -279,51 +279,79 @@ def _atomic_write_bytes(path: Path, data: bytes) -> None:
 
 
 def comic_dir_for(root: Path, comic_id: str, *, mode: str = "standalone", book: str = "") -> Path:
-    cid = _safe_id(comic_id)
-    if mode == "novel-linked" and book:
-        b = _safe_id(book)
-        return root / "novel" / b / "漫画" / cid
-    return root / "comics" / cid
+    """All comic projects live strictly under ``root/comics/<id>`` (never writes inside novel workspace)."""
+    return root / "comics" / _safe_id(comic_id)
 
 
 def list_comics(root: Path, *, book: str = "") -> list[dict[str, Any]]:
     items: list[dict[str, Any]] = []
-    scan_dirs: list[tuple[str, str, Path]] = [("standalone", "", root / "comics")]
-    if book:
-        scan_dirs.append(("novel-linked", _safe_id(book), root / "novel" / _safe_id(book) / "漫画"))
-    else:
-        novel_root = root / "novel"
-        if novel_root.is_dir():
-            for bf in sorted(novel_root.iterdir()):
-                cd = bf / "漫画"
-                if cd.is_dir():
-                    scan_dirs.append(("novel-linked", bf.name, cd))
-    for mode, linked_book, parent in scan_dirs:
-        if not parent.is_dir():
+    parent = root / "comics"
+    if not parent.is_dir():
+        return items
+    book_filter = _safe_id(book) if book else ""
+    for folder in sorted(parent.iterdir()):
+        dp = folder / DRAFT_FILE
+        if not dp.is_file():
             continue
-        for folder in sorted(parent.iterdir()):
-            dp = folder / DRAFT_FILE
-            if not dp.is_file():
+        try:
+            data = json.loads(dp.read_text(encoding="utf-8"))
+            mode = data.get("mode") if data.get("mode") in VALID_MODES else "standalone"
+            linked_book = str(data.get("linked_book") or "").strip() if mode == "novel-linked" else ""
+            if book_filter and linked_book != book_filter:
                 continue
-            try:
-                data = json.loads(dp.read_text(encoding="utf-8"))
-                panels = data.get("panels") or []
-                done = sum(1 for p in panels if p.get("status") == "succeeded")
-                items.append({
-                    "id": data.get("id") or folder.name,
-                    "title": data.get("title") or folder.name,
-                    "series": str(data.get("series") or (linked_book if mode == "novel-linked" else "")).strip()[:60],
-                    "mode": mode,
-                    "linked_book": linked_book,
-                    "layout": data.get("layout") or "grid-2x2",
-                    "style_preset": data.get("style_preset") or "chibi-2x2",
-                    "revision": int(data.get("revision") or 0),
-                    "panel_count": len(panels),
-                    "succeeded_count": done,
-                })
-            except (OSError, ValueError):
-                continue
+            panels = data.get("panels") or []
+            done = sum(1 for p in panels if p.get("status") == "succeeded")
+            items.append({
+                "id": data.get("id") or folder.name,
+                "title": data.get("title") or folder.name,
+                "series": str(data.get("series") or (linked_book if mode == "novel-linked" else "")).strip()[:60],
+                "mode": mode,
+                "linked_book": linked_book,
+                "layout": data.get("layout") or "grid-2x2",
+                "style_preset": data.get("style_preset") or "chibi-2x2",
+                "revision": int(data.get("revision") or 0),
+                "panel_count": len(panels),
+                "succeeded_count": done,
+            })
+        except (OSError, ValueError):
+            continue
     return items
+
+
+def resolve_novel_root(docs_dir: Path | None = None) -> Path:
+    """Read-only path to the active profile's sibling Hakowire novel workspace."""
+    override = (os.environ.get("HAKOWIRE_WORKSPACES_DIR") or "").strip()
+    if override:
+        return Path(override).expanduser() / "novel"
+    docs = docs_dir if docs_dir is not None else (Path.home() / "Documents")
+    profile = _active_profile()
+    if profile:
+        return docs / "hakowire-workspaces" / "profiles" / profile / "novel"
+    primary = docs / "hakowire-workspaces" / "novel"
+    legacy = docs / "ink-workspaces" / "novel"
+    if not primary.exists() and legacy.exists():
+        return legacy
+    return primary
+
+
+def list_novel_books(docs_dir: Path | None = None) -> dict[str, Any]:
+    """Read-only discovery of books and chapter numbers in the sibling novel workspace."""
+    novel_root = resolve_novel_root(docs_dir)
+    if not novel_root.is_dir():
+        return {"available": False, "books": []}
+    books: list[dict[str, Any]] = []
+    for folder in sorted(novel_root.iterdir()):
+        if not folder.is_dir() or folder.name.startswith("."):
+            continue
+        chapters: set[int] = set()
+        prose_dir = folder / "正文"
+        if prose_dir.is_dir():
+            for fp in prose_dir.glob("*.md"):
+                m = re.search(r"第0*(\d+)章", fp.stem)
+                if m:
+                    chapters.add(int(m.group(1)))
+        books.append({"name": folder.name, "chapters": sorted(chapters)})
+    return {"available": True, "books": books}
 
 
 def create_comic(
@@ -732,12 +760,9 @@ def rename_series(root: Path, old_series: str, new_series: str) -> dict[str, Any
 
 
 def delete_comic(root: Path, comic_id: str, *, mode: str = "standalone", book: str = "") -> dict[str, Any]:
-    """Safely delete a comic project directory inside the expected workspace parent."""
+    """Safely delete a comic project directory inside ``root/comics``."""
     cdir = comic_dir_for(root, comic_id, mode=mode, book=book).resolve()
-    if mode == "novel-linked" and book:
-        expected_parent = (root / "novel" / _safe_id(book) / "漫画").resolve()
-    else:
-        expected_parent = (root / "comics").resolve()
+    expected_parent = (root / "comics").resolve()
     if cdir.parent != expected_parent:
         raise ValueError("非法的漫画项目路径")
     if not (cdir / DRAFT_FILE).is_file():
@@ -866,5 +891,7 @@ def import_from_chapter(cdir: Path, novel_book_dir: Path, chapter: int) -> dict[
         if i < len(paras):
             snippet = paras[i][:120]
             p["prompt"] = f"场景：{snippet}"
+    draft["mode"] = "novel-linked"
+    draft["linked_book"] = novel_book_dir.name
     draft["linked_chapter"] = int(chapter)
     return save_draft(cdir, draft, expected_revision=draft["revision"])
