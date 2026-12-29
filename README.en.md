@@ -4,6 +4,8 @@
 
 **Hakowire Comic** is a standalone comic storyboard workbench plugin for Hermes Desktop with a built-in stateless multi-backend image adapter.
 
+> **Companion Plugin**: [Hakowire Novel Workbench](https://github.com/IS77488/hakowire) (long-form novel writing, outline, and world-building studio). Both plugins are completely independent; when installed in the same `HERMES_PROFILE`, Hakowire Comic can optionally **read** novel chapters for one-click storyboard import and jump back to `/hakowire`.
+
 ![Hakowire Comic Workbench](assets/screenshot-comic.png)
 
 ## Highlights

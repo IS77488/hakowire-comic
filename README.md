@@ -4,6 +4,8 @@
 
 **Hakowire Comic** 是面向 Hermes Desktop 的独立漫画分镜工作台插件，内置无状态多后端视觉适配器，零多余依赖、默认开箱即用。
 
+> **配套插件**：[Hakowire 小说写作台](https://github.com/IS77488/hakowire)（长篇写作、大纲与世界观工作台）。两者完全独立、零强依赖；同 profile 安装后可**只读**导入小说章节到分镜提示词，并在顶部一键跳回 `/hakowire`。
+
 ![Hakowire Comic Workbench](assets/screenshot-comic.png)
 
 ## 核心特性
