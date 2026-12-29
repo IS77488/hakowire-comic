@@ -1,0 +1,8 @@
+{
+  "name": "hakowire-comic",
+  "label": "Hakowire 漫画台",
+  "description": "独立漫画分镜工作台，支持 2×2 四格 / 1×N 条漫排版、系列分组管理、气泡编辑与多后端生图。",
+  "icon": "LayoutGrid",
+  "tab": { "path": "/hakowire-comic", "hidden": true },
+  "api": "plugin_api.py"
+}
