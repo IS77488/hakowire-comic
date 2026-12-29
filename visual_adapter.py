@@ -116,6 +116,21 @@ def _is_loopback_url(url: str) -> bool:
     return host in ("127.0.0.1", "localhost", "::1")
 
 
+def _is_timeout_exc(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    if isinstance(exc, urllib.error.URLError) and isinstance(exc.reason, TimeoutError):
+        return True
+    return False
+
+
+def _open_url(req: urllib.request.Request | str, *, timeout: float, bypass_proxy: bool = False):
+    if bypass_proxy:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        return opener.open(req, timeout=timeout)
+    return urllib.request.urlopen(req, timeout=timeout)
+
+
 def _release_local_gpu(release_url: str, reason: str = "local_gpu") -> dict[str, Any]:
     """Notify an explicitly configured loopback inference gateway to unload resident LLM."""
     clean_url = str(release_url or "").strip()
@@ -144,7 +159,7 @@ def _fetch_url_as_b64(url: str, timeout: float = 60.0, max_bytes: int = 20 * 102
     if parsed.scheme not in ("http", "https"):
         raise ValueError(f"unsupported image URL scheme: {parsed.scheme}")
     req = urllib.request.Request(url, headers={"User-Agent": "hakowire-visual/0.1"})
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
+    with _open_url(req, timeout=timeout, bypass_proxy=_is_loopback_url(url)) as resp:
         ctype = (resp.headers.get("Content-Type") or "image/png").split(";", 1)[0].strip()
         data = resp.read(max_bytes + 1)
         if not data:
@@ -236,7 +251,7 @@ def _gen_openai_compat(req: dict[str, Any], e: Mapping[str, str]) -> dict[str, A
         headers={"Content-Type": "application/json", "Authorization": f"Bearer {api_key}"},
     )
     try:
-        with urllib.request.urlopen(http_req, timeout=120) as resp:
+        with _open_url(http_req, timeout=120, bypass_proxy=_is_loopback_url(base)) as resp:
             obj = json.loads(resp.read().decode("utf-8"))
         item = (obj.get("data") or [{}])[0]
         b64 = item.get("b64_json")
@@ -262,7 +277,8 @@ def _gen_openai_compat(req: dict[str, Any], e: Mapping[str, str]) -> dict[str, A
         body = exc.read().decode("utf-8", errors="replace")
         return {"ok": False, "error_type": "http_error", "error": _sanitize(f"HTTP {exc.code}: {body}", [api_key])}
     except Exception as exc:
-        return {"ok": False, "error_type": "network_error", "error": _sanitize(repr(exc), [api_key])}
+        err_type = "timeout" if _is_timeout_exc(exc) else "network_error"
+        return {"ok": False, "error_type": err_type, "error": _sanitize(repr(exc), [api_key])}
 
 
 def _gen_gemini(req: dict[str, Any], e: Mapping[str, str]) -> dict[str, Any]:
@@ -283,7 +299,8 @@ def _gen_gemini(req: dict[str, Any], e: Mapping[str, str]) -> dict[str, Any]:
             mime, b64 = parsed
             parts_in.append({"inlineData": {"mimeType": mime, "data": b64}})
     parts_in.append({"text": prompt})
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"
+    quoted_model = urllib.parse.quote(model, safe="")
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{quoted_model}:generateContent"
     payload = {
         "contents": [{"parts": parts_in}],
         "generationConfig": {"responseModalities": ["IMAGE"]},
@@ -320,7 +337,8 @@ def _gen_gemini(req: dict[str, Any], e: Mapping[str, str]) -> dict[str, Any]:
         body = exc.read().decode("utf-8", errors="replace")
         return {"ok": False, "error_type": "http_error", "error": _sanitize(f"HTTP {exc.code}: {body}", [api_key])}
     except Exception as exc:
-        return {"ok": False, "error_type": "network_error", "error": _sanitize(repr(exc), [api_key])}
+        err_type = "timeout" if _is_timeout_exc(exc) else "network_error"
+        return {"ok": False, "error_type": err_type, "error": _sanitize(repr(exc), [api_key])}
 
 
 def _gen_sdwebui(local_url: str, req: dict[str, Any], release_info: dict[str, Any]) -> dict[str, Any]:
@@ -366,7 +384,7 @@ def _gen_sdwebui(local_url: str, req: dict[str, Any], release_info: dict[str, An
             "contract_version": CONTRACT_VERSION,
             "job_id": str(req.get("job_id") or ""),
             "provider": "local_gpu",
-            "error_type": "local_error",
+            "error_type": "timeout" if _is_timeout_exc(exc) else "local_error",
             "error": _sanitize(repr(exc), []),
             "released_local_gpu": True,
             "meta": {"release": release_info, "local_kind": "sdwebui"},
@@ -424,7 +442,12 @@ def _build_comfyui_workflow(
     model_lc = model_raw.lower()
     raw_prompt = str(req.get("prompt") or "").strip()
     bubble_mode = str(req.get("bubble_mode") or "canvas").strip().lower()
-    seed = int(req["seed"]) if req.get("seed") is not None else random.randint(1, 2**31 - 1)
+    raw_seed = req.get("seed")
+    if raw_seed is not None and str(raw_seed).strip() != "":
+        seed_val = int(raw_seed)
+        seed = seed_val if seed_val >= 0 else random.randint(1, 2**31 - 1)
+    else:
+        seed = random.randint(1, 2**31 - 1)
     safe_job = re.sub(r"[^a-zA-Z0-9_-]", "", str(req.get("job_id") or ""))[:24] or uuid.uuid4().hex[:8]
     aspect = str(req.get("aspect_ratio") or "square")
     w, h = _ASPECT_SIZES.get(aspect, (1024, 1024))
@@ -532,6 +555,14 @@ def _read_log_tail(log_path: Path, start_offset: int) -> str:
     return lines[-1][:180] if lines else ""
 
 
+def _default_comfyui_python(comfy_dir: Path, *, is_windows: bool | None = None) -> Path:
+    win = (os.name == "nt") if is_windows is None else is_windows
+    if win:
+        return comfy_dir / ".venv" / "Scripts" / "python.exe"
+    cand = comfy_dir / ".venv" / "bin" / "python"
+    return cand if cand.is_file() else (comfy_dir / ".venv" / "bin" / "python3")
+
+
 def _ensure_comfyui_running(
     opener: urllib.request.OpenerDirector,
     base: str,
@@ -558,7 +589,7 @@ def _ensure_comfyui_running(
             return {"ok": False, "started": False, "skipped": "dir_unconfigured"}
         comfy_dir = Path(raw_dir)
         py_override = (e.get("HAKOWIRE_VISUAL_COMFYUI_PYTHON") or "").strip()
-        py_exe = Path(py_override) if py_override else comfy_dir / ".venv" / "Scripts" / "python.exe"
+        py_exe = Path(py_override) if py_override else _default_comfyui_python(comfy_dir)
         main_py = comfy_dir / "main.py"
         if not (py_exe.is_file() and main_py.is_file()):
             return {"ok": False, "started": False, "skipped": "not_installed"}
@@ -635,13 +666,25 @@ def _gen_comfyui(local_url: str, req: dict[str, Any], release_info: dict[str, An
         }
     try:
         workflow, wf_err, resolved_model = _build_comfyui_workflow(opener, base, req)
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        return {
+            "ok": False,
+            "contract_version": CONTRACT_VERSION,
+            "job_id": str(req.get("job_id") or ""),
+            "provider": "local_gpu",
+            "error_type": "http_error",
+            "error": _sanitize(f"ComfyUI HTTP {exc.code}: {body}", []),
+            "released_local_gpu": True,
+            "meta": {"release": release_info, "autostart": autostart_info, "local_kind": "comfyui"},
+        }
     except urllib.error.URLError as exc:
         return {
             "ok": False,
             "contract_version": CONTRACT_VERSION,
             "job_id": str(req.get("job_id") or ""),
             "provider": "local_gpu",
-            "error_type": "local_unreachable",
+            "error_type": "timeout" if _is_timeout_exc(exc) else "local_unreachable",
             "error": _sanitize(f"无法连接本机 ComfyUI（{base}），请确认 ComfyUI 已启动：{exc}", []),
             "released_local_gpu": True,
             "meta": {"release": release_info, "autostart": autostart_info, "local_kind": "comfyui"},
@@ -652,7 +695,7 @@ def _gen_comfyui(local_url: str, req: dict[str, Any], release_info: dict[str, An
             "contract_version": CONTRACT_VERSION,
             "job_id": str(req.get("job_id") or ""),
             "provider": "local_gpu",
-            "error_type": "local_error",
+            "error_type": "timeout" if _is_timeout_exc(exc) else "local_error",
             "error": _sanitize(repr(exc), []),
             "released_local_gpu": True,
             "meta": {"release": release_info, "autostart": autostart_info, "local_kind": "comfyui"},
@@ -732,19 +775,38 @@ def _gen_comfyui(local_url: str, req: dict[str, Any], release_info: dict[str, An
                         }
             time.sleep(1.5)
         return {"ok": False, "error_type": "timeout", "error": "ComfyUI 生成超时", "released_local_gpu": True, "meta": {"release": release_info, "autostart": autostart_info, "prompt_id": pid}}
+    except urllib.error.HTTPError as exc:
+        body = exc.read().decode("utf-8", errors="replace")
+        return {
+            "ok": False,
+            "contract_version": CONTRACT_VERSION,
+            "job_id": str(req.get("job_id") or ""),
+            "provider": "local_gpu",
+            "model": resolved_model,
+            "error_type": "http_error",
+            "error": _sanitize(f"ComfyUI HTTP {exc.code}: {body}", []),
+            "released_local_gpu": True,
+            "meta": {"release": release_info, "autostart": autostart_info, "local_kind": "comfyui"},
+        }
     except urllib.error.URLError as exc:
         return {
             "ok": False,
             "contract_version": CONTRACT_VERSION,
             "job_id": str(req.get("job_id") or ""),
             "provider": "local_gpu",
-            "error_type": "local_unreachable",
+            "error_type": "timeout" if _is_timeout_exc(exc) else "local_unreachable",
             "error": _sanitize(f"无法连接本机 ComfyUI（{base}），请确认 ComfyUI 已启动：{exc}", []),
             "released_local_gpu": True,
             "meta": {"release": release_info, "autostart": autostart_info, "local_kind": "comfyui"},
         }
     except Exception as exc:
-        return {"ok": False, "error_type": "local_error", "error": _sanitize(repr(exc), []), "released_local_gpu": True, "meta": {"release": release_info, "autostart": autostart_info, "local_kind": "comfyui"}}
+        return {
+            "ok": False,
+            "error_type": "timeout" if _is_timeout_exc(exc) else "local_error",
+            "error": _sanitize(repr(exc), []),
+            "released_local_gpu": True,
+            "meta": {"release": release_info, "autostart": autostart_info, "local_kind": "comfyui"},
+        }
 
 
 def _gen_local_gpu(req: dict[str, Any], e: Mapping[str, str]) -> dict[str, Any]:

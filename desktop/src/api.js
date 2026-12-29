@@ -18,15 +18,29 @@ function errorMessage(err) {
   return msg || '请求失败'
 }
 
+let pluginRest = null
+
+function setPluginRest(fn) {
+  pluginRest = typeof fn === 'function' ? fn : null
+}
+
 async function api(path, options = {}) {
   const method = options.method || 'GET'
-  const body = options.body
-  const url = API + path
+  const rawBody = options.body
+  const body = rawBody !== undefined && typeof rawBody === 'string'
+    ? (() => { try { return JSON.parse(rawBody) } catch { return rawBody } })()
+    : rawBody
+  const reqOpts = { method, ...(body !== undefined ? { body } : {}) }
+  if (typeof pluginRest === 'function') {
+    return await pluginRest(path, reqOpts)
+  }
   if (typeof host !== 'undefined' && host && typeof host.rest === 'function') {
-    return await host.rest(url, {
-      method,
-      ...(body !== undefined ? { body } : {})
-    })
+    return await host.rest(path, reqOpts)
+  }
+  const url = API + path
+  const bridge = typeof window !== 'undefined' ? window.hermesDesktop : null
+  if (bridge && typeof bridge.api === 'function') {
+    return await bridge.api({ path: url, ...reqOpts })
   }
   const resp = await fetch(url, {
     method,

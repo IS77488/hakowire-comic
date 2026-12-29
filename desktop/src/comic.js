@@ -26,6 +26,41 @@ function clamp01(val, fallback = 0) {
   return Math.max(0, Math.min(1, Math.round(num * 10000) / 10000))
 }
 
+const MAX_COMIC_IMAGE_CACHE = 48
+
+function comicImageCacheKey(draft, assetId) {
+  if (!draft?.id || !assetId) return ''
+  return `${draft.id}|${draft.mode || 'standalone'}|${assetId}`
+}
+
+function mergeServerDraftStatus(localDraft, serverDraft) {
+  if (!serverDraft) return localDraft
+  if (!localDraft || localDraft.id !== serverDraft.id) return serverDraft
+  const serverPanels = new Map((serverDraft.panels || []).map(p => [p.id, p]))
+  const localPanels = Array.isArray(localDraft.panels) ? localDraft.panels : []
+  const mergedPanels = localPanels.map(lp => {
+    const sp = serverPanels.get(lp.id)
+    if (!sp) return lp
+    return {
+      ...lp,
+      status: sp.status,
+      job_id: sp.job_id ?? null,
+      asset_id: sp.asset_id || lp.asset_id || null,
+      error: sp.error ?? null
+    }
+  })
+  const localIds = new Set(localPanels.map(p => p.id))
+  for (const sp of serverDraft.panels || []) {
+    if (!localIds.has(sp.id)) mergedPanels.push(sp)
+  }
+  return {
+    ...localDraft,
+    revision: serverDraft.revision,
+    paused: Boolean(serverDraft.paused),
+    panels: mergedPanels
+  }
+}
+
 function clampRelativeBubble(b = {}) {
   const kind = COMIC_BUBBLE_KINDS.some(item => item.id === b.kind) ? b.kind : 'speech'
   const direction = b.direction === 'vertical' || b.direction === 'horizontal'
@@ -411,7 +446,8 @@ function renderComicToCanvas(canvas, draft, imagesMap, selectedPanelId = '', sel
     ctx.clip()
 
     // Layer 1: Base image (cover crop)
-    const img = p.asset_id && imagesMap?.get(p.asset_id)
+    const cacheKey = comicImageCacheKey(draft, p.asset_id)
+    const img = (cacheKey && imagesMap?.get(cacheKey)) || (p.asset_id && imagesMap?.get(p.asset_id))
     if (img) {
       const scale = Math.max(r.w / img.width, r.h / img.height)
       const dw = img.width * scale
@@ -479,6 +515,7 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
   const imagesRef = useRef(new Map())
   const geomRef = useRef(null)
   const dragRef = useRef(null)
+  const dirtyRef = useRef(false)
 
   const readPref = key => {
     try { return typeof localStorage !== 'undefined' ? (localStorage.getItem(key) || '') : '' } catch { return '' }
@@ -530,7 +567,23 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
     if (!refreshTick) return
     void refreshList()
     if (draft?.id) {
-      void openComic({ id: draft.id, mode: draft.mode, linked_book: draft.linked_book })
+      if (dirtyRef.current) {
+        const qs = new URLSearchParams({
+          comic_id: draft.id,
+          mode: draft.mode || 'standalone',
+          book: draft.linked_book || ''
+        })
+        void (async () => {
+          try {
+            const data = await api('/comic/draft?' + qs.toString())
+            if (data?.draft) {
+              setDraft(prev => (prev && prev.id === data.draft.id ? mergeServerDraftStatus(prev, data.draft) : prev))
+            }
+          } catch { /* ignore */ }
+        })()
+      } else {
+        void openComic({ id: draft.id, mode: draft.mode, linked_book: draft.linked_book })
+      }
     }
   }, [refreshTick])
 
@@ -557,6 +610,7 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
       })
       const data = await api('/comic/draft?' + qs.toString())
       if (data?.draft) {
+        dirtyRef.current = false
         setDraft(data.draft)
         setSelectedPanelId(data.draft.panels?.[0]?.id || 'panel-001')
         setSelectedBubbleId('')
@@ -577,11 +631,12 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
     let alive = true
     const missing = []
     for (const p of draft.panels || []) {
-      if (p.asset_id && !imagesRef.current.has(p.asset_id)) missing.push(p.asset_id)
+      const key = comicImageCacheKey(draft, p.asset_id)
+      if (key && !imagesRef.current.has(key)) missing.push({ assetId: p.asset_id, key })
     }
     if (!missing.length) return
     ;(async () => {
-      for (const assetId of missing) {
+      for (const { assetId, key } of missing) {
         try {
           const qs = new URLSearchParams({
             comic_id: draft.id,
@@ -597,7 +652,11 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
             img.onerror = resolve
             img.src = `data:${res.mime_type || 'image/png'};base64,${res.data_b64}`
           })
-          imagesRef.current.set(assetId, img)
+          if (imagesRef.current.size >= MAX_COMIC_IMAGE_CACHE) {
+            const oldestKey = imagesRef.current.keys().next().value
+            if (oldestKey !== undefined) imagesRef.current.delete(oldestKey)
+          }
+          imagesRef.current.set(key, img)
           if (alive) setImagesTick(t => t + 1)
         } catch { /* ignore individual asset failure */ }
       }
@@ -624,6 +683,7 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
         }
       })
       if (res?.draft) {
+        dirtyRef.current = false
         setDraft(res.draft)
         setNotice(`已保存 r${res.draft.revision}`)
       }
@@ -656,6 +716,7 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
         }
       })
       if (res?.draft) {
+        dirtyRef.current = false
         setDraft(res.draft)
         setSelectedPanelId(res.draft.panels?.[0]?.id || 'panel-001')
         setNewOpen(false)
@@ -679,6 +740,7 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
   )
 
   const mutatePanel = useCallback((pid, updater) => {
+    dirtyRef.current = true
     setDraft(prev => {
       if (!prev) return prev
       return {
@@ -708,7 +770,9 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
           async: true
         }
       })
-      if (res?.draft) setDraft(res.draft)
+      if (res?.draft) {
+        setDraft(prev => (prev && prev.id === res.draft.id ? mergeServerDraftStatus(prev, res.draft) : prev))
+      }
       if (res?.started) {
         setPollingPanelId(pid)
         setBatchPolling(true)
@@ -733,7 +797,9 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
         method: 'POST',
         body: { comic_id: draft.id, mode: draft.mode, book: draft.linked_book || '' }
       })
-      if (res?.draft) setDraft(res.draft)
+      if (res?.draft) {
+        setDraft(prev => (prev && prev.id === res.draft.id ? mergeServerDraftStatus(prev, res.draft) : prev))
+      }
       setNotice('已暂停（不再提交下一格）')
     } catch (err) {
       setError(errorMessage(err))
@@ -764,7 +830,9 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
           }))
         }
       })
-      if (res?.draft) setDraft(res.draft)
+      if (res?.draft) {
+        setDraft(prev => (prev && prev.id === res.draft.id ? mergeServerDraftStatus(prev, res.draft) : prev))
+      }
       setPollingPanelId('')
       setBatchPolling(true)
       setNotice(draft.paused ? '已继续逐格串行生成，进度自动刷新中…' : '已开始逐格串行生成，进度自动刷新中…')
@@ -775,7 +843,9 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
       })
       try {
         const snap = await api('/comic/draft?' + qs.toString())
-        if (snap?.draft) setDraft(snap.draft)
+        if (snap?.draft) {
+          setDraft(prev => (prev && prev.id === snap.draft.id ? mergeServerDraftStatus(prev, snap.draft) : prev))
+        }
         void refreshList()
       } catch { /* interval will retry */ }
     } catch (err) {
@@ -806,7 +876,12 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
         body: { comic_id: item.id, mode: item.mode || 'standalone', book: item.linked_book || '' }
       })
       setConfirmDeleteKey('')
+      const prefix = `${item.id}|${item.mode || 'standalone'}|`
+      for (const k of Array.from(imagesRef.current.keys())) {
+        if (k.startsWith(prefix)) imagesRef.current.delete(k)
+      }
       if (draft?.id === item.id && (draft?.mode || 'standalone') === (item.mode || 'standalone') && (draft?.linked_book || '') === (item.linked_book || '')) {
+        dirtyRef.current = false
         setDraft(null)
         setSelectedBubbleId('')
         setBatchPolling(false)
@@ -835,7 +910,7 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
         const data = await api('/comic/draft?' + qs.toString())
         if (!alive || !data?.draft) return
         const next = data.draft
-        setDraft(next)
+        setDraft(prev => (prev && prev.id === next.id ? mergeServerDraftStatus(prev, next) : prev))
         void refreshList()
         const panels = next.panels || []
         if (pollingPanelId) {
@@ -900,6 +975,7 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
           const rx = r.x + (selB.x + selB.w) * r.w
           const ry = r.y + (selB.y + selB.h) * r.h
           if (Math.hypot(cx - rx, cy - ry) <= 20) {
+            try { canvas.setPointerCapture?.(event.pointerId) } catch { /* ignore */ }
             dragRef.current = {
               mode: 'resize',
               panelId: r.panel.id,
@@ -921,6 +997,7 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
           const ty = r.y + b.tail_y * r.h
           if (Math.hypot(cx - tx, cy - ty) <= 24) {
             setSelectedBubbleId(b.id)
+            try { canvas.setPointerCapture?.(event.pointerId) } catch { /* ignore */ }
             dragRef.current = {
               mode: 'tail',
               panelId: r.panel.id,
@@ -941,6 +1018,7 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
           const bh = b.h * r.h
           if (cx >= bx && cx <= bx + bw && cy >= by && cy <= by + bh) {
             setSelectedBubbleId(b.id)
+            try { canvas.setPointerCapture?.(event.pointerId) } catch { /* ignore */ }
             dragRef.current = {
               mode: 'move',
               panelId: r.panel.id,
@@ -1002,7 +1080,12 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
     }))
   }, [mutatePanel])
 
-  const canvasPointerUp = useCallback(() => { dragRef.current = null }, [])
+  const canvasPointerUp = useCallback(event => {
+    if (dragRef.current && event?.pointerId !== undefined) {
+      try { canvasRef.current?.releasePointerCapture?.(event.pointerId) } catch { /* ignore */ }
+    }
+    dragRef.current = null
+  }, [])
 
   const activeProvider = useMemo(
     () => (providers || []).find(pr => pr.id === (selectedPanel?.backend || 'mock')) || null,
@@ -1063,7 +1146,10 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
         method: 'POST',
         body: { comic_id: draft.id, book: draft.linked_book, chapter: ch }
       })
-      if (res?.draft) setDraft(res.draft)
+      if (res?.draft) {
+        dirtyRef.current = false
+        setDraft(res.draft)
+      }
       setNotice(`已导入《${draft.linked_book}》第 ${ch} 章分镜提示词`)
     } catch (err) {
       setError(errorMessage(err))
@@ -1492,7 +1578,10 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
                     className: 'hw-comic-title-input',
                     value: draft.title || '',
                     placeholder: '漫画标题',
-                    onChange: e => setDraft(d => ({ ...d, title: e.target.value }))
+                    onChange: e => {
+                      dirtyRef.current = true
+                      setDraft(d => ({ ...d, title: e.target.value }))
+                    }
                   }),
                   jsx('input', {
                     className: 'hw-comic-series-input',
@@ -1500,7 +1589,10 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
                     value: draft.series || '',
                     placeholder: '系列',
                     title: '所属系列 / 文件夹（保存后生效）',
-                    onChange: e => setDraft(d => ({ ...d, series: e.target.value }))
+                    onChange: e => {
+                      dirtyRef.current = true
+                      setDraft(d => ({ ...d, series: e.target.value }))
+                    }
                   }),
                   jsx('span', { className: 'hw-comic-rev', children: `r${draft.revision}` })
                 ]
@@ -1566,7 +1658,8 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
                   className: 'hw-comic-canvas',
                   onPointerDown: canvasPointerDown,
                   onPointerMove: canvasPointerMove,
-                  onPointerUp: canvasPointerUp
+                  onPointerUp: canvasPointerUp,
+                  onPointerCancel: canvasPointerUp
                 })
               })
             : jsx('div', {
@@ -1729,6 +1822,7 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
                         : (selectedPanel.model_id || models[0] || 'mock-png-v1')
                       writePref('hakowire.comic.lastBackend', nextBackend)
                       writePref('hakowire.comic.lastModel', nextModel)
+                      dirtyRef.current = true
                       setDraft(prev => {
                         if (!prev) return prev
                         return {
@@ -1767,6 +1861,7 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
                               const curBackend = selectedPanel.backend || draft?.default_backend || 'mock'
                               writePref('hakowire.comic.lastBackend', curBackend)
                               writePref('hakowire.comic.lastModel', nextModel)
+                              dirtyRef.current = true
                               setDraft(prev => {
                                 if (!prev) return prev
                                 return {
@@ -1786,7 +1881,26 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
                         : jsx('input', {
                             value: selectedPanel.model_id || '',
                             placeholder: 'model_id',
-                            onChange: e => mutatePanel(selectedPanel.id, p => ({ ...p, model_id: e.target.value }))
+                            onChange: e => {
+                              const nextModel = e.target.value
+                              const curBackend = selectedPanel.backend || draft?.default_backend || 'mock'
+                              writePref('hakowire.comic.lastBackend', curBackend)
+                              writePref('hakowire.comic.lastModel', nextModel)
+                              dirtyRef.current = true
+                              setDraft(prev => {
+                                if (!prev) return prev
+                                return {
+                                  ...prev,
+                                  default_backend: curBackend,
+                                  default_model_id: nextModel,
+                                  panels: prev.panels.map(p => (
+                                    p.id === selectedPanel.id || p.status !== 'succeeded'
+                                      ? { ...p, model_id: nextModel }
+                                      : p
+                                  ))
+                                }
+                              })
+                            }
                           })
                     ]
                   }),
@@ -1826,13 +1940,14 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
                         { x: 0.60, y: 0.72, tail_x: 0.66, tail_y: 0.56 }
                       ]
                       const slot = slots[(selectedPanel.bubbles || []).length % slots.length]
+                      const rect = geomRef.current?.rects?.find(r => r.panel?.id === selectedPanel.id)
                       const nb = fitBubbleToText({
                         kind: 'speech',
                         direction: draft?.layout === 'strip-1xn' ? 'vertical' : 'horizontal',
                         text: '台词文本',
                         font_size: 22,
                         ...slot
-                      })
+                      }, rect?.w, rect?.h)
                       mutatePanel(selectedPanel.id, p => ({ ...p, bubbles: [...(p.bubbles || []), nb] }))
                       setSelectedBubbleId(nb.id)
                     },
@@ -1961,10 +2076,13 @@ function ComicStudio({ activeBook = '', books = [], novelCatalog = [], onContext
                   jsx('button', {
                     type: 'button',
                     style: { flex: 1 },
-                    onClick: () => mutatePanel(selectedPanel.id, p => ({
-                      ...p,
-                      bubbles: p.bubbles.map(b => b.id === selectedBubble.id ? fitBubbleToText(b) : b)
-                    })),
+                    onClick: () => {
+                      const rect = geomRef.current?.rects?.find(r => r.panel?.id === selectedPanel.id)
+                      mutatePanel(selectedPanel.id, p => ({
+                        ...p,
+                        bubbles: p.bubbles.map(b => b.id === selectedBubble.id ? fitBubbleToText(b, rect?.w, rect?.h) : b)
+                      }))
+                    },
                     children: '自适应大小'
                   }),
                   jsx('button', {

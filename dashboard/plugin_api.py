@@ -6,6 +6,7 @@ Exposes only ``/comic/*`` routes. Never reads ``.env``, ``config.yaml``, or ``st
 from __future__ import annotations
 
 import base64
+import binascii
 import importlib.util
 import os
 import subprocess
@@ -104,11 +105,13 @@ def comic_get_draft(
     book: str = Query(default=""),
 ) -> dict[str, Any]:
     cm = _load_comic()
-    cdir = cm.comic_dir_for(_root(), comic_id, mode=mode, book=book)
     try:
+        cdir = cm.comic_dir_for(_root(), comic_id, mode=mode, book=book)
         return {"ok": True, "draft": cm.load_draft(cdir, recover_orphans=True)}
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.put("/comic/draft")
@@ -123,8 +126,8 @@ def comic_put_draft(payload: dict = Body(...)) -> dict[str, Any]:
     expected = payload.get("expected_revision")
     if expected is None:
         raise HTTPException(status_code=400, detail="缺少 expected_revision")
-    cdir = cm.comic_dir_for(_root(), comic_id, mode=mode, book=book)
     try:
+        cdir = cm.comic_dir_for(_root(), comic_id, mode=mode, book=book)
         saved = cm.save_draft(cdir, draft, expected_revision=int(expected))
         return {"ok": True, "draft": saved}
     except cm.RevisionConflictError as exc:
@@ -142,12 +145,12 @@ def comic_generate_panel(payload: dict = Body(...)) -> dict[str, Any]:
     book = str(payload.get("book") or "").strip()
     if not comic_id or not panel_id:
         raise HTTPException(status_code=400, detail="缺少 comic_id 或 panel_id")
-    cdir = cm.comic_dir_for(_root(), comic_id, mode=mode, book=book)
     backend = str(payload["backend"]).strip() if payload.get("backend") else None
     model_id = str(payload["model_id"]).strip() if payload.get("model_id") else None
     seed = int(payload["seed"]) if payload.get("seed") is not None and str(payload.get("seed")).strip() != "" else None
     prompt = str(payload["prompt"]) if payload.get("prompt") is not None else None
     try:
+        cdir = cm.comic_dir_for(_root(), comic_id, mode=mode, book=book)
         if bool(payload.get("async")):
             return cm.start_panel_job_async(
                 cdir,
@@ -181,11 +184,11 @@ def comic_batch_start(payload: dict = Body(...)) -> dict[str, Any]:
     comic_id = str(payload.get("comic_id") or "").strip()
     mode = str(payload.get("mode") or "standalone")
     book = str(payload.get("book") or "").strip()
-    cdir = cm.comic_dir_for(_root(), comic_id, mode=mode, book=book)
     backend = str(payload["backend"]).strip() if payload.get("backend") else None
     model_id = str(payload["model_id"]).strip() if payload.get("model_id") else None
     panels_patch = payload.get("panels") if isinstance(payload.get("panels"), list) else None
     try:
+        cdir = cm.comic_dir_for(_root(), comic_id, mode=mode, book=book)
         return cm.start_batch_serial(
             cdir,
             adapter=_adapter(cm),
@@ -195,6 +198,8 @@ def comic_batch_start(payload: dict = Body(...)) -> dict[str, Any]:
         )
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/comic/batch/pause")
@@ -203,11 +208,13 @@ def comic_batch_pause(payload: dict = Body(...)) -> dict[str, Any]:
     comic_id = str(payload.get("comic_id") or "").strip()
     mode = str(payload.get("mode") or "standalone")
     book = str(payload.get("book") or "").strip()
-    cdir = cm.comic_dir_for(_root(), comic_id, mode=mode, book=book)
     try:
+        cdir = cm.comic_dir_for(_root(), comic_id, mode=mode, book=book)
         return {"ok": True, "draft": cm.pause_batch(cdir)}
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.post("/comic/series/move")
@@ -246,7 +253,10 @@ def comic_open_folder(payload: dict = Body(...)) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="缺少 comic_id")
     mode = str(payload.get("mode") or "standalone")
     book = str(payload.get("book") or "").strip()
-    cdir = cm.comic_dir_for(_root(), comic_id, mode=mode, book=book)
+    try:
+        cdir = cm.comic_dir_for(_root(), comic_id, mode=mode, book=book)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if not cdir.is_dir():
         raise HTTPException(status_code=404, detail="找不到漫画项目目录")
     try:
@@ -278,17 +288,26 @@ def comic_asset_upload(payload: dict = Body(...)) -> dict[str, Any]:
     comic_id = str(payload.get("comic_id") or "").strip()
     mode = str(payload.get("mode") or "standalone")
     book = str(payload.get("book") or "").strip()
-    data_b64 = str(payload.get("data_b64") or "").split(",", 1)[-1]
+    data_b64 = str(payload.get("data_b64") or "").split(",", 1)[-1].strip()
     name_hint = str(payload.get("name_hint") or "ref")
     if not comic_id or not data_b64:
         raise HTTPException(status_code=400, detail="缺少 comic_id 或图片数据")
-    cdir = cm.comic_dir_for(_root(), comic_id, mode=mode, book=book)
     try:
-        raw = base64.b64decode(data_b64)
-        rel = cm.save_asset_bytes(cdir, raw, name_hint=name_hint)
-        return {"ok": True, "asset_id": rel}
-    except Exception as exc:
+        cdir = cm.comic_dir_for(_root(), comic_id, mode=mode, book=book)
+    except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        raw = base64.b64decode(data_b64, validate=True)
+    except (ValueError, binascii.Error) as exc:
+        raise HTTPException(status_code=400, detail=f"无效的 base64 图片数据：{exc}") from exc
+    with cm._dir_lock(cdir):
+        if not (cdir / cm.DRAFT_FILE).is_file():
+            raise HTTPException(status_code=404, detail=f"找不到漫画项目：{comic_id}")
+        try:
+            rel = cm.save_asset_bytes(cdir, raw, name_hint=name_hint)
+            return {"ok": True, "asset_id": rel}
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/comic/novel-books")
@@ -304,19 +323,23 @@ def comic_import_from_chapter(payload: dict = Body(...)) -> dict[str, Any]:
     book = str(payload.get("book") or "").strip()
     if not comic_id or not book:
         raise HTTPException(status_code=400, detail="缺少 comic_id 或 book")
+    if "/" in book or "\\" in book or book in (".", "..") or book.startswith("."):
+        raise HTTPException(status_code=400, detail="非法的书目名称")
     try:
         chapter = int(payload.get("chapter") or 1)
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=400, detail="chapter 必须为整数") from exc
     novel_root = cm.resolve_novel_root().resolve()
-    novel_dir = (novel_root / cm._safe_id(book)).resolve()
+    novel_dir = (novel_root / book).resolve()
     if novel_dir.parent != novel_root or not novel_dir.is_dir():
         raise HTTPException(status_code=404, detail=f"未在小说工作区找到书目：{book}")
-    cdir = cm.comic_dir_for(_root(), comic_id)
     try:
+        cdir = cm.comic_dir_for(_root(), comic_id)
         return {"ok": True, "draft": cm.import_from_chapter(cdir, novel_dir, chapter)}
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
 @router.get("/comic/asset")
@@ -327,8 +350,8 @@ def comic_get_asset(
     book: str = Query(default=""),
 ) -> dict[str, Any]:
     cm = _load_comic()
-    cdir = cm.comic_dir_for(_root(), comic_id, mode=mode, book=book)
     try:
+        cdir = cm.comic_dir_for(_root(), comic_id, mode=mode, book=book)
         raw, mime = cm.read_asset_bytes(cdir, asset_id)
         return {"ok": True, "asset_id": asset_id, "mime_type": mime, "data_b64": base64.b64encode(raw).decode("ascii")}
     except FileNotFoundError as exc:

@@ -32,49 +32,43 @@ function ComicWorkbench() {
       jsxs('header', {
         className: 'ink-brandbar',
         children: [
-          jsxs('div', {
-            className: 'ink-brand',
+          jsx('span', { className: 'ink-logo', children: hakowireIcon('comic', 16) }),
+          jsxs('span', {
+            className: 'ink-brandname',
             children: [
-              jsx('span', { className: 'ink-brandmark', children: hakowireIcon('comic', 15) }),
-              jsxs('span', {
-                className: 'ink-brandname',
-                children: ['Hakowire Comic', jsx('i', { children: ' 漫画分镜工作台' })]
-              }),
-              comicCtx?.title
-                ? jsx('span', {
-                    className: 'ink-brandstatus',
-                    children: `${comicCtx.title} · ${comicCtx.layout === 'grid-2x2' ? '四格' : '条漫'}`
-                  })
-                : null
+              jsx('b', { children: 'Hakowire Comic' }),
+              jsx('i', { children: '漫画分镜工作台' })
             ]
           }),
-          jsxs('div', {
-            className: 'ink-pane-toggles',
-            children: [
-              comicCtx?.linked_book
-                ? jsxs('button', {
-                    type: 'button',
-                    className: 'ink-pane-toggle',
-                    title: `跳回小说写作台《${comicCtx.linked_book}》`,
-                    onClick: () => host?.navigate?.('/hakowire'),
-                    children: [hakowireIcon('book', 14), '打开小说台']
-                  })
-                : null,
-              jsxs('button', {
-                type: 'button',
-                className: 'ink-pane-toggle',
-                'aria-pressed': showSide,
-                onClick: () => setShowSide(v => !v),
-                children: [hakowireIcon('files', 14), '项目']
-              }),
-              jsxs('button', {
-                type: 'button',
-                className: 'ink-pane-toggle',
-                'aria-pressed': showInspector,
-                onClick: () => setShowInspector(v => !v),
-                children: [hakowireIcon('sliders', 14), '属性']
+          comicCtx?.title
+            ? jsx('span', {
+                className: 'ink-brandstatus',
+                children: `${comicCtx.title} · ${comicCtx.layout === 'grid-2x2' ? '四格' : '条漫'}`
               })
-            ]
+            : null,
+          jsx('span', { className: 'ink-brandspacer' }),
+          comicCtx?.linked_book
+            ? jsxs('button', {
+                type: 'button',
+                className: 'ink-pane-toggle',
+                title: `跳回小说写作台《${comicCtx.linked_book}》`,
+                onClick: () => host?.navigate?.('/hakowire'),
+                children: [hakowireIcon('book', 14), '打开小说台']
+              })
+            : null,
+          jsxs('button', {
+            type: 'button',
+            className: 'ink-pane-toggle',
+            'aria-pressed': showSide,
+            onClick: () => setShowSide(v => !v),
+            children: [hakowireIcon('files', 14), '项目']
+          }),
+          jsxs('button', {
+            type: 'button',
+            className: 'ink-pane-toggle',
+            'aria-pressed': showInspector,
+            onClick: () => setShowInspector(v => !v),
+            children: [hakowireIcon('sliders', 14), '属性']
           })
         ]
       }),
@@ -91,24 +85,24 @@ function ComicWorkbench() {
 }
 
 export default {
-  name: PANE_ID,
-  register(apiReg) {
+  id: PANE_ID,
+  name: 'Hakowire Comic',
+  register(ctx) {
     ensureStyle()
-    apiReg.register(ROUTES_AREA, {
-      id: PANE_ID,
-      path: ROUTE,
-      component: ComicWorkbench
-    })
-    apiReg.register(SIDEBAR_NAV_AREA, {
-      id: PANE_ID,
-      label: '漫画台',
-      icon: 'LayoutGrid',
-      path: ROUTE
-    })
-    apiReg.register(PALETTE_AREA, {
-      id: PANE_ID + '-open',
-      label: '打开 Hakowire 漫画台',
-      action: () => host.navigate(ROUTE)
-    })
+    setPluginRest(ctx?.rest)
+    ctx.registerMany([
+      { area: ROUTES_AREA, id: 'page', data: { path: ROUTE }, title: '漫画台', render: () => jsx(ComicWorkbench, {}) },
+      { area: SIDEBAR_NAV_AREA, id: 'nav', data: { codicon: 'layout-grid', label: '漫画台', path: ROUTE } },
+      {
+        area: PALETTE_AREA,
+        id: 'open',
+        data: {
+          id: 'hakowire-comic.open',
+          keywords: ['hakowire', 'comic', '漫画', '分镜', 'storyboard', '4koma'],
+          label: '打开 Hakowire 漫画台',
+          run: () => host.navigate(ROUTE)
+        }
+      }
+    ])
   }
 }

@@ -139,3 +139,351 @@ def test_novel_linkage_readonly_import(tmp_path, monkeypatch):
     # Novel file untouched and no files written inside novel workspace
     assert chap_file.read_text(encoding="utf-8") == orig_text
     assert not (novel_book / "漫画").exists()
+
+
+def test_c4_concurrency_atomic_writes_and_no_resurrection(tmp_path):
+    import base64
+    import threading
+
+    cm = _load("hc_comic_c4_t", ROOT / "hakowire_comic.py")
+    va = _load("hc_va_c4_t", ROOT / "visual_adapter.py")
+    png_b64 = base64.b64encode(va._make_panel_png(16, 16, (10, 20, 30), (40, 50, 60))).decode("ascii")
+
+    cm.create_comic(tmp_path, comic_id="race", title="Race", backend="mock")
+    cdir = cm.comic_dir_for(tmp_path, "race")
+
+    # (a) Concurrent atomic writes never collide on .tmp filenames
+    errors = []
+
+    def _writer(idx: int):
+        try:
+            for k in range(15):
+                cm._atomic_write_text(cdir / f"concurrent-{idx}.txt", f"{idx}-{k}")
+        except BaseException as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=_writer, args=(i,)) for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=5.0)
+    assert not errors
+    assert not list(cdir.glob("*.tmp"))
+
+    # (b) Concurrent save_draft vs _apply_panel_result serialized cleanly by _dir_lock
+    key, job_id, draft, target = cm._prepare_panel_job(cdir, "panel-001")
+    d = cm.load_draft(cdir, recover_orphans=False)
+    d["title"] = "Updated Title"
+    saved = cm.save_draft(cdir, d, expected_revision=d["revision"])
+    res_draft = cm._apply_panel_result(cdir, "panel-001", job_id, status="succeeded", asset_id="assets/a.png")
+    assert res_draft["title"] == "Updated Title"
+    assert res_draft["revision"] == saved["revision"] + 1
+    assert res_draft["panels"][0]["status"] == "succeeded"
+
+    # (c) _dir_lock is NOT held across adapter.generate() and deleted comics are NOT resurrected
+    entered = threading.Event()
+    proceed = threading.Event()
+    lock_held_during_generate = []
+
+    class SlowDeleteAdapter:
+        def generate(self, req):
+            # Verify _dir_lock(cdir) can be acquired from another thread while generate runs
+            entered.set()
+            proceed.wait(timeout=5.0)
+            return {"ok": True, "image_b64": png_b64}
+
+    cm.create_comic(tmp_path, comic_id="delrace", title="DelRace", backend="mock")
+    del_dir = cm.comic_dir_for(tmp_path, "delrace")
+    cm.start_panel_job_async(del_dir, "panel-001", adapter=SlowDeleteAdapter())
+    assert entered.wait(timeout=5.0)
+
+    # Delete while adapter.generate() is still running (must NOT deadlock on _dir_lock!)
+    deleted_done = threading.Event()
+
+    def _do_delete():
+        cm.delete_comic(tmp_path, "delrace")
+        deleted_done.set()
+
+    dt = threading.Thread(target=_do_delete)
+    dt.start()
+    assert deleted_done.wait(timeout=3.0), "_dir_lock must not be held across adapter.generate()"
+    assert not del_dir.exists()
+
+    # Now let SlowDeleteAdapter finish; it must NOT recreate del_dir/assets or draft.json
+    proceed.set()
+    time.sleep(0.25)
+    assert not del_dir.exists()
+    assert not (del_dir / cm.DRAFT_FILE).exists()
+    assert not (del_dir / cm.ASSETS_DIR).exists()
+
+
+def test_c4_batch_timeout_and_generation_fencing(tmp_path):
+    import base64
+    import threading
+
+    cm = _load("hc_comic_c4_batch_t", ROOT / "hakowire_comic.py")
+    va = _load("hc_va_c4_batch_t", ROOT / "visual_adapter.py")
+    assert cm._COMFYUI_DEFAULT_TIMEOUT >= 420
+    png_b64 = base64.b64encode(va._make_panel_png(16, 16, (20, 30, 40), (50, 60, 70))).decode("ascii")
+
+    cm.create_comic(tmp_path, comic_id="batchfence", title="Fence", backend="mock")
+    cdir = cm.comic_dir_for(tmp_path, "batchfence")
+
+    panel1_entered = threading.Event()
+    panel1_release = threading.Event()
+    calls = []
+
+    class ControlledAdapter:
+        def generate(self, req):
+            calls.append(req["prompt"])
+            if len(calls) == 1:
+                panel1_entered.set()
+                panel1_release.wait(timeout=5.0)
+            return {"ok": True, "image_b64": png_b64}
+
+    cm.start_batch_serial(cdir, adapter=ControlledAdapter())
+    assert panel1_entered.wait(timeout=5.0)
+    # Pause and immediately restart a new generation while old worker is fenced
+    cm.pause_batch(cdir)
+    cm.start_batch_serial(cdir, adapter=ControlledAdapter())
+    panel1_release.set()
+
+    deadline = time.time() + 10.0
+    while time.time() < deadline:
+        cur = cm.load_draft(cdir, recover_orphans=False)
+        if all(p["status"] == "succeeded" for p in cur["panels"]):
+            break
+        time.sleep(0.1)
+    cur = cm.load_draft(cdir, recover_orphans=False)
+    assert all(p["status"] == "succeeded" for p in cur["panels"])
+    # Each of the 4 panels generated once by the active generation (plus at most 1 in-flight panel-001 from gen 1)
+    assert len(calls) <= 5
+
+
+def test_c6_multivolume_upload_validation_and_id_rejection(tmp_path, monkeypatch):
+    import base64
+    from fastapi import FastAPI
+    from starlette.testclient import TestClient
+
+    cm = _load("hc_comic_c6_t", ROOT / "hakowire_comic.py")
+    va = _load("hc_va_c6_t", ROOT / "visual_adapter.py")
+    api_mod = _load("hc_api_c6_t", ROOT / "dashboard" / "plugin_api.py")
+
+    comic_root = tmp_path / "comics_ws"
+    novel_root = tmp_path / "novel_ws"
+    monkeypatch.setenv("HAKOWIRE_COMIC_WORKSPACES_DIR", str(comic_root))
+    monkeypatch.setenv("HAKOWIRE_WORKSPACES_DIR", str(tmp_path / "hw_ws"))
+
+    # Multi-volume novel structure + .versions / hidden dir skipping + punctuation in book title
+    book_name = "长夜：序章"
+    book_dir = tmp_path / "hw_ws" / "novel" / book_name
+    vol1 = book_dir / "正文" / "第一卷"
+    vol2 = book_dir / "正文" / "第二卷"
+    versions = book_dir / "正文" / ".versions"
+    hidden = book_dir / "正文" / ".drafts"
+    for d in (vol1, vol2, versions, hidden):
+        d.mkdir(parents=True)
+    (vol1 / "第001章.md").write_text("# 第一章\n\n雨夜灯塔。\n\n船长推门。\n", encoding="utf-8")
+    (vol2 / "第005章.md").write_text("# 第五章\n\n晨雾散去。\n\n港口苏醒。\n", encoding="utf-8")
+    (versions / "第099章.md").write_text("# 版本\n\n不应出现。\n", encoding="utf-8")
+    (hidden / "第088章.md").write_text("# 隐藏\n\n不应出现。\n", encoding="utf-8")
+
+    discovered = cm.list_novel_books()
+    assert discovered["available"] is True
+    assert discovered["books"] == [{"name": book_name, "chapters": [1, 5]}]
+
+    app = FastAPI()
+    app.include_router(api_mod.router, prefix="/api/plugins/hakowire-comic")
+    client = TestClient(app)
+
+    # Dot-only / empty ID rejection
+    for bad_id in ["...", ".", "..", "   "]:
+        r = client.post("/api/plugins/hakowire-comic/comic/create", json={"id": bad_id})
+        assert r.status_code == 400
+        r_del = client.post("/api/plugins/hakowire-comic/comic/delete", json={"comic_id": bad_id})
+        assert r_del.status_code == 400
+
+    # Asset upload requires existing draft.json (404) & valid base64 (400)
+    png_bytes = va._make_panel_png(12, 12, (1, 2, 3), (4, 5, 6))
+    valid_b64 = base64.b64encode(png_bytes).decode("ascii")
+    r_missing = client.post(
+        "/api/plugins/hakowire-comic/comic/asset/upload",
+        json={"comic_id": "nonexistent", "data_b64": valid_b64},
+    )
+    assert r_missing.status_code == 404
+    assert not (comic_root / "comics" / "nonexistent").exists()
+
+    r_create = client.post(
+        "/api/plugins/hakowire-comic/comic/create",
+        json={"id": "ep-mv", "title": "MultiVol", "mode": "novel-linked", "linked_book": book_name},
+    )
+    assert r_create.status_code == 200
+
+    r_bad_b64 = client.post(
+        "/api/plugins/hakowire-comic/comic/asset/upload",
+        json={"comic_id": "ep-mv", "data_b64": "not-valid-b64!@#"},
+    )
+    assert r_bad_b64.status_code == 400
+
+    r_ok_up = client.post(
+        "/api/plugins/hakowire-comic/comic/asset/upload",
+        json={"comic_id": "ep-mv", "data_b64": f"data:image/png;base64,{valid_b64}", "name_hint": "hero"},
+    )
+    assert r_ok_up.status_code == 200
+    assert r_ok_up.json()["asset_id"].startswith("assets/hero-")
+
+    # Import multi-volume chapter using exact punctuated book name (not mangled by _safe_id)
+    r_imp = client.post(
+        "/api/plugins/hakowire-comic/comic/import-from-chapter",
+        json={"comic_id": "ep-mv", "book": book_name, "chapter": 5},
+    )
+    assert r_imp.status_code == 200
+    imp_draft = r_imp.json()["draft"]
+    assert imp_draft["linked_book"] == book_name
+    assert "晨雾散去" in imp_draft["panels"][0]["prompt"]
+
+    # Path traversal in book name rejected
+    r_trav = client.post(
+        "/api/plugins/hakowire-comic/comic/import-from-chapter",
+        json={"comic_id": "ep-mv", "book": "../escape", "chapter": 1},
+    )
+    assert r_trav.status_code == 400
+
+
+def test_c7_visual_adapter_timeouts_http_seeds_quoting_proxy_and_posix(tmp_path, monkeypatch):
+    import io
+    import json
+    import urllib.error
+    import urllib.request
+
+    va = _load("hc_va_c7_t", ROOT / "visual_adapter.py")
+
+    # 1. TimeoutError and URLError(reason=TimeoutError) both -> error_type="timeout" across all 4 backends
+    for exc_factory in [
+        lambda: TimeoutError("timed out"),
+        lambda: urllib.error.URLError(TimeoutError("socket timed out")),
+    ]:
+        monkeypatch.setattr(urllib.request, "urlopen", lambda *a, **kw: (_ for _ in ()).throw(exc_factory()))
+
+        class FakeOpener:
+            def open(self, *a, **kw):
+                raise exc_factory()
+
+        monkeypatch.setattr(urllib.request, "build_opener", lambda *a, **kw: FakeOpener())
+
+        r_oai = va._gen_openai_compat({"prompt": "hi"}, {"HAKOWIRE_VISUAL_OPENAI_API_KEY": "sk-test-1234"})
+        assert r_oai["error_type"] == "timeout"
+
+        r_gem = va._gen_gemini({"prompt": "hi"}, {"HAKOWIRE_VISUAL_GEMINI_API_KEY": "gm-test-1234"})
+        assert r_gem["error_type"] == "timeout"
+
+        r_sd = va._gen_sdwebui("http://127.0.0.1:7860", {"prompt": "hi"}, {})
+        assert r_sd["error_type"] == "timeout"
+
+        r_comfy = va._gen_comfyui(
+            "http://127.0.0.1:8188",
+            {"prompt": "hi", "workflow": {"1": {}}},
+            {},
+            {"HAKOWIRE_VISUAL_LOCAL_AUTOSTART": "0"},
+        )
+        assert r_comfy["error_type"] == "timeout"
+
+    # 2. ComfyUI catches HTTPError BEFORE URLError -> error_type="http_error"
+    class HttpErrOpener:
+        def open(self, req, timeout=15):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if url.endswith("/system_stats"):
+                class _OkResp:
+                    status = 200
+                    def __enter__(self): return self
+                    def __exit__(self, *a): pass
+                return _OkResp()
+            raise urllib.error.HTTPError(url, 400, "Bad Request", {}, io.BytesIO(b'{"error":"bad node"}'))
+
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a, **kw: HttpErrOpener())
+    r_http = va._gen_comfyui(
+        "http://127.0.0.1:8188",
+        {"prompt": "hi", "workflow": {"1": {}}},
+        {},
+        {"HAKOWIRE_VISUAL_LOCAL_AUTOSTART": "0"},
+    )
+    assert r_http["error_type"] == "http_error"
+    assert "400" in r_http["error"]
+
+    # 3. Negative seeds normalized to random positive int for ComfyUI
+    class DummyOpener:
+        pass
+
+    wf_neg, err_neg, _ = va._build_comfyui_workflow(DummyOpener(), "http://127.0.0.1:8188", {"prompt": "cat", "seed": -1})
+    assert err_neg is None
+    assert isinstance(wf_neg["7"]["inputs"]["noise_seed"], int)
+    assert wf_neg["7"]["inputs"]["noise_seed"] >= 1
+
+    wf_zero, err_zero, _ = va._build_comfyui_workflow(DummyOpener(), "http://127.0.0.1:8188", {"prompt": "cat", "seed": 0})
+    assert err_zero is None
+    assert wf_zero["7"]["inputs"]["noise_seed"] == 0
+
+    # 4. Gemini URL-quotes model parameter & OpenAI-compat bypasses proxy for loopback URLs
+    seen_urls = []
+    proxy_bypassed = []
+
+    class CaptureResp:
+        def __init__(self, payload):
+            self._data = json.dumps(payload).encode("utf-8")
+        def read(self): return self._data
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+
+    def fake_urlopen(req, timeout=120):
+        seen_urls.append(req.full_url)
+        return CaptureResp({"candidates": [{"content": {"parts": [{"inlineData": {"mimeType": "image/png", "data": "AA=="}}]}}]})
+
+    class CaptureLoopbackOpener:
+        def open(self, req, timeout=120):
+            proxy_bypassed.append(req.full_url)
+            return CaptureResp({"data": [{"b64_json": "AA=="}]})
+
+    monkeypatch.setattr(urllib.request, "urlopen", fake_urlopen)
+    monkeypatch.setattr(urllib.request, "build_opener", lambda *a, **kw: CaptureLoopbackOpener())
+
+    r_gem_q = va._gen_gemini(
+        {"prompt": "hi", "model": "models/gemini-2.5?bad=1"},
+        {"HAKOWIRE_VISUAL_GEMINI_API_KEY": "gm-key-9999"},
+    )
+    assert r_gem_q["ok"] is True
+    assert "models%2Fgemini-2.5%3Fbad%3D1:generateContent" in seen_urls[0]
+
+    r_oai_loop = va._gen_openai_compat(
+        {"prompt": "hi"},
+        {"HAKOWIRE_VISUAL_OPENAI_API_KEY": "sk-key-9999", "HAKOWIRE_VISUAL_OPENAI_BASE_URL": "http://127.0.0.1:8000/v1"},
+    )
+    assert r_oai_loop["ok"] is True
+    assert proxy_bypassed == ["http://127.0.0.1:8000/v1/images/generations"]
+
+    # 5. POSIX .venv/bin/python detection in _ensure_comfyui_running
+    comfy_posix = tmp_path / "comfy_posix"
+    bin_dir = comfy_posix / ".venv" / "bin"
+    bin_dir.mkdir(parents=True)
+    py_posix = bin_dir / "python"
+    py_posix.write_text("#!/bin/sh\n", encoding="utf-8")
+    (comfy_posix / "main.py").write_text("print('hi')\n", encoding="utf-8")
+
+    assert va._default_comfyui_python(comfy_posix, is_windows=False) == py_posix
+    assert va._default_comfyui_python(comfy_posix, is_windows=True) == comfy_posix / ".venv" / "Scripts" / "python.exe"
+
+    spawned_cmds = []
+
+    class FakeProc:
+        pid = 1234
+        def poll(self): return 1
+
+    monkeypatch.setattr(va, "_default_comfyui_python", lambda d: va._default_comfyui_python.__wrapped__(d) if hasattr(va._default_comfyui_python, "__wrapped__") else d / ".venv" / "bin" / "python")
+    monkeypatch.setattr(va.subprocess, "Popen", lambda cmd, **kw: (spawned_cmds.append(cmd), FakeProc())[1])
+    res_posix = va._ensure_comfyui_running(
+        type("O", (), {"open": lambda *a, **kw: (_ for _ in ()).throw(OSError("down"))})(),
+        "http://127.0.0.1:8188",
+        {"HAKOWIRE_VISUAL_LOCAL_AUTOSTART": "1", "HAKOWIRE_VISUAL_COMFYUI_DIR": str(comfy_posix)},
+    )
+    assert spawned_cmds and spawned_cmds[0][0] == str(py_posix)
+    assert res_posix["started"] is True and res_posix["ok"] is False
+

@@ -23,6 +23,7 @@ import os
 import re
 import shutil
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -47,9 +48,33 @@ SUPPORTED_IMAGE_MIMES = {
     "image/webp": ".webp",
 }
 
+_COMFYUI_DEFAULT_TIMEOUT = 420
 _ACTIVE_JOBS: dict[str, str] = {}  # f"{comic_dir}|{panel_id}" -> job_id
 _ACTIVE_LOCK = threading.Lock()
+_BATCH_LOCK = threading.Lock()
 _BATCH_THREADS: dict[str, threading.Event] = {}  # str(comic_dir) -> pause event
+_BATCH_GENERATION: dict[str, int] = {}  # str(comic_dir) -> monotonic generation
+_DIR_LOCKS: dict[str, threading.RLock] = {}
+_DIR_LOCKS_GUARD = threading.Lock()
+
+
+def _dir_lock(cdir: Path) -> threading.RLock:
+    key = str(Path(cdir).resolve())
+    with _DIR_LOCKS_GUARD:
+        lock = _DIR_LOCKS.get(key)
+        if lock is None:
+            lock = threading.RLock()
+            _DIR_LOCKS[key] = lock
+        return lock
+
+
+def _require_valid_comic_id(comic_id: Any) -> str:
+    raw = str(comic_id or "").strip()
+    cleaned = re.sub(r'[<>:"/\\|?*\x00-\x1f]+', "-", raw).strip(" .")
+    cleaned = re.sub(r"-{2,}", "-", cleaned)
+    if not cleaned or cleaned in (".", ".."):
+        raise ValueError(f"非法的漫画项目 ID：{comic_id!r}")
+    return cleaned[:64]
 
 
 class RevisionConflictError(ValueError):
@@ -264,23 +289,30 @@ def render_storyboard_md(draft: dict[str, Any]) -> str:
     return "\n".join(lines).rstrip() + "\n"
 
 
-def _atomic_write_text(path: Path, text: str) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(text, encoding="utf-8", newline="\n")
-    os.replace(tmp, path)
-
-
 def _atomic_write_bytes(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_bytes(data)
-    os.replace(tmp, path)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as fp:
+            fp.write(data)
+            fp.flush()
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        raise
+
+
+def _atomic_write_text(path: Path, text: str) -> None:
+    _atomic_write_bytes(path, text.encode("utf-8"))
 
 
 def comic_dir_for(root: Path, comic_id: str, *, mode: str = "standalone", book: str = "") -> Path:
     """All comic projects live strictly under ``root/comics/<id>`` (never writes inside novel workspace)."""
-    return root / "comics" / _safe_id(comic_id)
+    return root / "comics" / _require_valid_comic_id(comic_id)
 
 
 def list_comics(root: Path, *, book: str = "") -> list[dict[str, Any]]:
@@ -288,7 +320,7 @@ def list_comics(root: Path, *, book: str = "") -> list[dict[str, Any]]:
     parent = root / "comics"
     if not parent.is_dir():
         return items
-    book_filter = _safe_id(book) if book else ""
+    book_filter = str(book or "").strip()
     for folder in sorted(parent.iterdir()):
         dp = folder / DRAFT_FILE
         if not dp.is_file():
@@ -334,6 +366,20 @@ def resolve_novel_root(docs_dir: Path | None = None) -> Path:
     return primary
 
 
+def _iter_chapter_files(prose_dir: Path):
+    if not prose_dir.is_dir():
+        return
+    for fp in sorted(prose_dir.rglob("*.md")):
+        try:
+            rel_parts = fp.relative_to(prose_dir).parts
+        except ValueError:
+            continue
+        if any(part.startswith(".") or part == ".versions" for part in rel_parts):
+            continue
+        if fp.is_file():
+            yield fp
+
+
 def list_novel_books(docs_dir: Path | None = None) -> dict[str, Any]:
     """Read-only discovery of books and chapter numbers in the sibling novel workspace."""
     novel_root = resolve_novel_root(docs_dir)
@@ -345,11 +391,10 @@ def list_novel_books(docs_dir: Path | None = None) -> dict[str, Any]:
             continue
         chapters: set[int] = set()
         prose_dir = folder / "正文"
-        if prose_dir.is_dir():
-            for fp in prose_dir.glob("*.md"):
-                m = re.search(r"第0*(\d+)章", fp.stem)
-                if m:
-                    chapters.add(int(m.group(1)))
+        for fp in _iter_chapter_files(prose_dir):
+            m = re.search(r"第0*(\d+)章", fp.stem)
+            if m:
+                chapters.add(int(m.group(1)))
         books.append({"name": folder.name, "chapters": sorted(chapters)})
     return {"available": True, "books": books}
 
@@ -370,75 +415,79 @@ def create_comic(
     backend: str = "",
     model_id: str = "",
 ) -> dict[str, Any]:
-    cdir = comic_dir_for(root, comic_id, mode=mode, book=linked_book)
-    if (cdir / DRAFT_FILE).is_file():
-        raise FileExistsError(f"漫画项目已存在：{_safe_id(comic_id)}")
-    n_panels = 4 if layout == "grid-2x2" else max(1, min(12, int(panel_count or 4)))
-    clean_backend = str(backend or "").strip()
-    clean_model = str(model_id or "").strip()
-    panels = []
-    for i in range(1, n_panels + 1):
-        panel = _default_panel(i, layout)
-        if clean_backend:
-            panel["backend"] = clean_backend
-        if clean_model:
-            panel["model_id"] = clean_model
-        panels.append(panel)
-    draft = normalize_draft({
-        "schema_version": SCHEMA_VERSION,
-        "id": _safe_id(comic_id),
-        "revision": 0,
-        "layout": layout,
-        "title": title or comic_id,
-        "series": str(series or (linked_book if mode == "novel-linked" else "")).strip()[:60],
-        "default_backend": clean_backend,
-        "default_model_id": clean_model,
-        "mode": mode,
-        "linked_book": linked_book if mode == "novel-linked" else "",
-        "linked_chapter": linked_chapter,
-        "style_preset": style_preset or ("chibi-2x2" if layout == "grid-2x2" else "manga-strip"),
-        "bubble_mode": bubble_mode,
-        "paused": False,
-        "characters": [],
-        "panels": panels,
-    })
-    (cdir / ASSETS_DIR).mkdir(parents=True, exist_ok=True)
-    return save_draft(cdir, draft, expected_revision=0)
+    clean_id = _require_valid_comic_id(comic_id)
+    cdir = comic_dir_for(root, clean_id, mode=mode, book=linked_book)
+    with _dir_lock(cdir):
+        if (cdir / DRAFT_FILE).is_file():
+            raise FileExistsError(f"漫画项目已存在：{clean_id}")
+        n_panels = 4 if layout == "grid-2x2" else max(1, min(12, int(panel_count or 4)))
+        clean_backend = str(backend or "").strip()
+        clean_model = str(model_id or "").strip()
+        panels = []
+        for i in range(1, n_panels + 1):
+            panel = _default_panel(i, layout)
+            if clean_backend:
+                panel["backend"] = clean_backend
+            if clean_model:
+                panel["model_id"] = clean_model
+            panels.append(panel)
+        draft = normalize_draft({
+            "schema_version": SCHEMA_VERSION,
+            "id": clean_id,
+            "revision": 0,
+            "layout": layout,
+            "title": title or clean_id,
+            "series": str(series or (linked_book if mode == "novel-linked" else "")).strip()[:60],
+            "default_backend": clean_backend,
+            "default_model_id": clean_model,
+            "mode": mode,
+            "linked_book": linked_book if mode == "novel-linked" else "",
+            "linked_chapter": linked_chapter,
+            "style_preset": style_preset or ("chibi-2x2" if layout == "grid-2x2" else "manga-strip"),
+            "bubble_mode": bubble_mode,
+            "paused": False,
+            "characters": [],
+            "panels": panels,
+        })
+        (cdir / ASSETS_DIR).mkdir(parents=True, exist_ok=True)
+        return save_draft(cdir, draft, expected_revision=0)
 
 
 def load_draft(cdir: Path, *, recover_orphans: bool = True) -> dict[str, Any]:
-    dp = cdir / DRAFT_FILE
-    if not dp.is_file():
-        raise FileNotFoundError(f"找不到漫画草稿：{dp}")
-    data = normalize_draft(json.loads(dp.read_text(encoding="utf-8")))
-    if recover_orphans:
-        changed = False
-        with _ACTIVE_LOCK:
-            for p in data["panels"]:
-                if p["status"] == "running":
-                    key = f"{cdir.resolve()}|{p['id']}"
-                    if _ACTIVE_JOBS.get(key) != p.get("job_id"):
-                        p["status"] = "interrupted"
-                        p["error"] = "进程重启或任务中断，请手动决定是否重绘（不会自动重发付费请求）"
-                        changed = True
-        if changed:
-            data = save_draft(cdir, data, expected_revision=data["revision"])
-    return data
+    with _dir_lock(cdir):
+        dp = cdir / DRAFT_FILE
+        if not dp.is_file():
+            raise FileNotFoundError(f"找不到漫画草稿：{dp}")
+        data = normalize_draft(json.loads(dp.read_text(encoding="utf-8")))
+        if recover_orphans:
+            changed = False
+            with _ACTIVE_LOCK:
+                for p in data["panels"]:
+                    if p["status"] == "running":
+                        key = f"{cdir.resolve()}|{p['id']}"
+                        if _ACTIVE_JOBS.get(key) != p.get("job_id"):
+                            p["status"] = "interrupted"
+                            p["error"] = "进程重启或任务中断，请手动决定是否重绘（不会自动重发付费请求）"
+                            changed = True
+            if changed:
+                data = save_draft(cdir, data, expected_revision=data["revision"])
+        return data
 
 
 def save_draft(cdir: Path, draft: dict[str, Any], expected_revision: int | None) -> dict[str, Any]:
-    dp = cdir / DRAFT_FILE
-    current_rev = 0
-    if dp.is_file():
-        cur = json.loads(dp.read_text(encoding="utf-8"))
-        current_rev = int(cur.get("revision") or 0)
-        if expected_revision is not None and int(expected_revision) != current_rev:
-            raise RevisionConflictError(expected_revision, current_rev)
-    normalized = normalize_draft(draft)
-    normalized["revision"] = current_rev + 1
-    _atomic_write_text(dp, json.dumps(normalized, ensure_ascii=False, indent=2) + "\n")
-    _atomic_write_text(cdir / STORYBOARD_MD, render_storyboard_md(normalized))
-    return normalized
+    with _dir_lock(cdir):
+        dp = cdir / DRAFT_FILE
+        current_rev = 0
+        if dp.is_file():
+            cur = json.loads(dp.read_text(encoding="utf-8"))
+            current_rev = int(cur.get("revision") or 0)
+            if expected_revision is not None and int(expected_revision) != current_rev:
+                raise RevisionConflictError(expected_revision, current_rev)
+        normalized = normalize_draft(draft)
+        normalized["revision"] = current_rev + 1
+        _atomic_write_text(dp, json.dumps(normalized, ensure_ascii=False, indent=2) + "\n")
+        _atomic_write_text(cdir / STORYBOARD_MD, render_storyboard_md(normalized))
+        return normalized
 
 
 def save_asset_bytes(cdir: Path, raw: bytes, *, name_hint: str = "asset") -> str:
@@ -449,7 +498,8 @@ def save_asset_bytes(cdir: Path, raw: bytes, *, name_hint: str = "asset") -> str
         raise ValueError("仅支持有效的 PNG / JPEG / WEBP 图片")
     fname = f"{_safe_id(name_hint, 'asset')}-{uuid.uuid4().hex[:8]}{ext}"
     rel = f"{ASSETS_DIR}/{fname}"
-    _atomic_write_bytes(cdir / rel, raw)
+    with _dir_lock(cdir):
+        _atomic_write_bytes(cdir / rel, raw)
     return rel
 
 
@@ -575,19 +625,22 @@ def _apply_panel_result(
     error: str | None = None,
 ) -> dict[str, Any]:
     """Commit a completed job result ONLY if panel.job_id still matches (stale-result guard)."""
-    cur = load_draft(cdir, recover_orphans=False)
-    for p in cur["panels"]:
-        if p["id"] != panel_id:
-            continue
-        if p.get("job_id") != job_id:
-            # Stale late completion from an earlier redraw — drop silently without overwriting.
-            return cur
-        p["status"] = status
-        if asset_id is not None:
-            p["asset_id"] = asset_id
-        p["error"] = error
-        return save_draft(cdir, cur, expected_revision=cur["revision"])
-    return cur
+    with _dir_lock(cdir):
+        if not (cdir / DRAFT_FILE).is_file():
+            return {}
+        cur = load_draft(cdir, recover_orphans=False)
+        for p in cur["panels"]:
+            if p["id"] != panel_id:
+                continue
+            if p.get("job_id") != job_id:
+                # Stale late completion from an earlier redraw — drop silently without overwriting.
+                return cur
+            p["status"] = status
+            if asset_id is not None:
+                p["asset_id"] = asset_id
+            p["error"] = error
+            return save_draft(cdir, cur, expected_revision=cur["revision"])
+        return cur
 
 
 def _prepare_panel_job(
@@ -599,29 +652,30 @@ def _prepare_panel_job(
     seed: int | None = None,
     prompt: str | None = None,
 ) -> tuple[str, str, dict[str, Any], dict[str, Any]]:
-    draft = load_draft(cdir, recover_orphans=False)
-    target = next((p for p in draft["panels"] if p["id"] == panel_id), None)
-    if target is None:
-        raise ValueError(f"找不到分镜格：{panel_id}")
-    job_id = f"job-{uuid.uuid4().hex[:10]}"
-    target["job_id"] = job_id
-    target["status"] = "running"
-    target["error"] = None
-    if backend is not None:
-        target["backend"] = backend
-    if model_id is not None:
-        target["model_id"] = model_id
-    if seed is not None:
-        target["seed"] = int(seed)
-    if prompt is not None:
-        target["prompt"] = str(prompt)
-    draft = save_draft(cdir, draft, expected_revision=draft["revision"])
-    target = next(p for p in draft["panels"] if p["id"] == panel_id)
+    with _dir_lock(cdir):
+        draft = load_draft(cdir, recover_orphans=False)
+        target = next((p for p in draft["panels"] if p["id"] == panel_id), None)
+        if target is None:
+            raise ValueError(f"找不到分镜格：{panel_id}")
+        job_id = f"job-{uuid.uuid4().hex[:10]}"
+        target["job_id"] = job_id
+        target["status"] = "running"
+        target["error"] = None
+        if backend is not None:
+            target["backend"] = backend
+        if model_id is not None:
+            target["model_id"] = model_id
+        if seed is not None:
+            target["seed"] = int(seed)
+        if prompt is not None:
+            target["prompt"] = str(prompt)
+        draft = save_draft(cdir, draft, expected_revision=draft["revision"])
+        target = next(p for p in draft["panels"] if p["id"] == panel_id)
 
-    key = f"{cdir.resolve()}|{panel_id}"
-    with _ACTIVE_LOCK:
-        _ACTIVE_JOBS[key] = job_id
-    return key, job_id, draft, target
+        key = f"{cdir.resolve()}|{panel_id}"
+        with _ACTIVE_LOCK:
+            _ACTIVE_JOBS[key] = job_id
+        return key, job_id, draft, target
 
 
 def _execute_panel_job(
@@ -636,6 +690,10 @@ def _execute_panel_job(
 ) -> dict[str, Any]:
     try:
         aspect = "square" if draft["layout"] == "grid-2x2" else "landscape"
+        with _dir_lock(cdir):
+            if not (cdir / DRAFT_FILE).is_file():
+                return {}
+            refs = _refs_as_data_urls(cdir, draft, target)
         req = {
             "job_id": job_id,
             "prompt": _compose_panel_prompt(draft, target),
@@ -644,23 +702,34 @@ def _execute_panel_job(
             "aspect_ratio": aspect,
             "seed": target.get("seed"),
             "bubble_mode": draft.get("bubble_mode") or "canvas",
-            "references": _refs_as_data_urls(cdir, draft, target),
+            "references": refs,
         }
+        # NEVER hold _dir_lock(cdir) across adapter.generate(...)
         res = adapter.generate(req)
-        if not res or not res.get("ok"):
-            err_type = str((res or {}).get("error_type") or "error")
-            err_msg = str((res or {}).get("error") or "生成失败")
-            # Timeouts stay `unknown` so caller verifies before retrying a paid call.
-            next_status = "unknown" if err_type == "timeout" else "failed"
-            return _apply_panel_result(cdir, panel_id, job_id, status=next_status, error=err_msg)
-        raw = base64.b64decode(str(res.get("image_b64") or ""))
-        if not _sniff_image_ext(raw):
-            return _apply_panel_result(cdir, panel_id, job_id, status="failed", error="视觉插件返回了无效图片字节")
-        asset_rel = save_asset_bytes(cdir, raw, name_hint=f"{panel_id}-{job_id}")
-        return _apply_panel_result(cdir, panel_id, job_id, status="succeeded", asset_id=asset_rel, error=None)
+        with _dir_lock(cdir):
+            if not (cdir / DRAFT_FILE).is_file():
+                return {}
+            if not res or not res.get("ok"):
+                err_type = str((res or {}).get("error_type") or "error")
+                err_msg = str((res or {}).get("error") or "生成失败")
+                # Timeouts stay `unknown` so caller verifies before retrying a paid call.
+                next_status = "unknown" if err_type == "timeout" else "failed"
+                return _apply_panel_result(cdir, panel_id, job_id, status=next_status, error=err_msg)
+            raw = base64.b64decode(str(res.get("image_b64") or ""))
+            if not _sniff_image_ext(raw):
+                return _apply_panel_result(cdir, panel_id, job_id, status="failed", error="视觉插件返回了无效图片字节")
+            cur = load_draft(cdir, recover_orphans=False)
+            cur_p = next((p for p in cur["panels"] if p["id"] == panel_id), None)
+            if cur_p is None or cur_p.get("job_id") != job_id:
+                return cur
+            asset_rel = save_asset_bytes(cdir, raw, name_hint=f"{panel_id}-{job_id}")
+            return _apply_panel_result(cdir, panel_id, job_id, status="succeeded", asset_id=asset_rel, error=None)
     except Exception as exc:
-        err_status = "unknown" if isinstance(exc, TimeoutError) else "failed"
-        return _apply_panel_result(cdir, panel_id, job_id, status=err_status, error=f"{type(exc).__name__}: {exc}")
+        with _dir_lock(cdir):
+            if not (cdir / DRAFT_FILE).is_file():
+                return {}
+            err_status = "unknown" if isinstance(exc, TimeoutError) else "failed"
+            return _apply_panel_result(cdir, panel_id, job_id, status=err_status, error=f"{type(exc).__name__}: {exc}")
     finally:
         with _ACTIVE_LOCK:
             if _ACTIVE_JOBS.get(key) == job_id:
@@ -727,10 +796,11 @@ def set_comic_series(
 ) -> dict[str, Any]:
     """Update a single comic project's series/folder label atomically."""
     cdir = comic_dir_for(root, comic_id, mode=mode, book=book)
-    draft = load_draft(cdir, recover_orphans=False)
-    draft["series"] = str(series or "").strip()[:60]
-    saved = save_draft(cdir, draft, expected_revision=draft["revision"])
-    return {"ok": True, "draft": saved}
+    with _dir_lock(cdir):
+        draft = load_draft(cdir, recover_orphans=False)
+        draft["series"] = str(series or "").strip()[:60]
+        saved = save_draft(cdir, draft, expected_revision=draft["revision"])
+        return {"ok": True, "draft": saved}
 
 
 def rename_series(root: Path, old_series: str, new_series: str) -> dict[str, Any]:
@@ -750,10 +820,11 @@ def rename_series(root: Path, old_series: str, new_series: str) -> dict[str, Any
             book=item.get("linked_book") or "",
         )
         try:
-            draft = load_draft(cdir, recover_orphans=False)
-            draft["series"] = new_clean
-            save_draft(cdir, draft, expected_revision=draft["revision"])
-            updated += 1
+            with _dir_lock(cdir):
+                draft = load_draft(cdir, recover_orphans=False)
+                draft["series"] = new_clean
+                save_draft(cdir, draft, expected_revision=draft["revision"])
+                updated += 1
         except (OSError, ValueError):
             continue
     return {"ok": True, "old_series": old_clean, "new_series": new_clean, "updated_count": updated}
@@ -765,13 +836,17 @@ def delete_comic(root: Path, comic_id: str, *, mode: str = "standalone", book: s
     expected_parent = (root / "comics").resolve()
     if cdir.parent != expected_parent:
         raise ValueError("非法的漫画项目路径")
-    if not (cdir / DRAFT_FILE).is_file():
-        raise FileNotFoundError(f"找不到漫画项目：{cdir.name}")
-    ev = _BATCH_THREADS.pop(str(cdir), None)
-    if ev is not None:
-        ev.set()
-    shutil.rmtree(cdir)
-    return {"ok": True, "id": cdir.name, "deleted": True}
+    key = str(cdir)
+    with _dir_lock(cdir):
+        if not (cdir / DRAFT_FILE).is_file():
+            raise FileNotFoundError(f"找不到漫画项目：{cdir.name}")
+        with _BATCH_LOCK:
+            _BATCH_GENERATION[key] = _BATCH_GENERATION.get(key, 0) + 1
+            ev = _BATCH_THREADS.pop(key, None)
+            if ev is not None:
+                ev.set()
+        shutil.rmtree(cdir)
+        return {"ok": True, "id": cdir.name, "deleted": True}
 
 
 def start_batch_serial(
@@ -784,53 +859,67 @@ def start_batch_serial(
 ) -> dict[str, Any]:
     """Start or resume serial per-panel generation for unfinished panels, honoring pause and backend."""
     key = str(cdir.resolve())
-    prev_ev = _BATCH_THREADS.get(key)
-    if prev_ev is not None:
-        prev_ev.set()
-    draft = load_draft(cdir, recover_orphans=True)
-    draft["paused"] = False
+    with _dir_lock(cdir):
+        with _BATCH_LOCK:
+            prev_ev = _BATCH_THREADS.get(key)
+            if prev_ev is not None:
+                prev_ev.set()
+            gen = _BATCH_GENERATION.get(key, 0) + 1
+            _BATCH_GENERATION[key] = gen
 
-    if isinstance(panels_patch, list):
-        patch_map = {str(item.get("id") or ""): item for item in panels_patch if isinstance(item, dict)}
-        for p in draft["panels"]:
-            patch = patch_map.get(p["id"])
-            if not patch:
-                continue
-            if "prompt" in patch and patch["prompt"] is not None:
-                p["prompt"] = str(patch["prompt"])
-            if patch.get("backend"):
-                p["backend"] = str(patch["backend"]).strip()
-            if patch.get("model_id"):
-                p["model_id"] = str(patch["model_id"]).strip()
-            if patch.get("seed") is not None and str(patch.get("seed")).strip() != "":
-                try:
-                    p["seed"] = int(patch["seed"])
-                except (TypeError, ValueError):
-                    pass
+        draft = load_draft(cdir, recover_orphans=True)
+        draft["paused"] = False
 
-    eff_backend = str(backend or draft.get("default_backend") or "").strip()
-    eff_model = str(model_id or draft.get("default_model_id") or "").strip()
-    if eff_backend:
-        draft["default_backend"] = eff_backend
-    if eff_model:
-        draft["default_model_id"] = eff_model
-    if eff_backend and (backend is not None or eff_backend != "mock"):
-        for p in draft["panels"]:
-            if p["status"] in ("pending", "interrupted", "failed", "unknown"):
-                if backend is not None or p.get("backend") in ("", "mock", None):
-                    p["backend"] = eff_backend
-                    if eff_model:
-                        p["model_id"] = eff_model
+        if isinstance(panels_patch, list):
+            patch_map = {str(item.get("id") or ""): item for item in panels_patch if isinstance(item, dict)}
+            for p in draft["panels"]:
+                patch = patch_map.get(p["id"])
+                if not patch:
+                    continue
+                if "prompt" in patch and patch["prompt"] is not None:
+                    p["prompt"] = str(patch["prompt"])
+                if patch.get("backend"):
+                    p["backend"] = str(patch["backend"]).strip()
+                if patch.get("model_id"):
+                    p["model_id"] = str(patch["model_id"]).strip()
+                if patch.get("seed") is not None and str(patch.get("seed")).strip() != "":
+                    try:
+                        p["seed"] = int(patch["seed"])
+                    except (TypeError, ValueError):
+                        pass
 
-    draft = save_draft(cdir, draft, expected_revision=draft["revision"])
-    ev = threading.Event()
-    _BATCH_THREADS[key] = ev
+        eff_backend = str(backend or draft.get("default_backend") or "").strip()
+        eff_model = str(model_id or draft.get("default_model_id") or "").strip()
+        if eff_backend:
+            draft["default_backend"] = eff_backend
+        if eff_model:
+            draft["default_model_id"] = eff_model
+        if eff_backend and (backend is not None or eff_backend != "mock"):
+            for p in draft["panels"]:
+                if p["status"] in ("pending", "interrupted", "failed", "unknown"):
+                    if backend is not None or p.get("backend") in ("", "mock", None):
+                        p["backend"] = eff_backend
+                        if eff_model:
+                            p["model_id"] = eff_model
+
+        draft = save_draft(cdir, draft, expected_revision=draft["revision"])
+        ev = threading.Event()
+        with _BATCH_LOCK:
+            _BATCH_THREADS[key] = ev
+
+    def _fenced() -> bool:
+        if ev.is_set():
+            return True
+        with _BATCH_LOCK:
+            return _BATCH_GENERATION.get(key) != gen
 
     def _worker():
         try:
+            if not (cdir / DRAFT_FILE).is_file():
+                return
             cur = load_draft(cdir, recover_orphans=False)
             for p in cur["panels"]:
-                if ev.is_set():
+                if _fenced() or not (cdir / DRAFT_FILE).is_file():
                     break
                 latest = load_draft(cdir, recover_orphans=False)
                 if latest.get("paused"):
@@ -839,9 +928,9 @@ def start_batch_serial(
                 if latest_p is None:
                     continue
                 if latest_p["status"] == "running":
-                    wait_deadline = time.time() + 180.0
+                    wait_deadline = time.time() + _COMFYUI_DEFAULT_TIMEOUT + 30.0
                     while time.time() < wait_deadline:
-                        if ev.is_set():
+                        if _fenced() or not (cdir / DRAFT_FILE).is_file():
                             return
                         latest = load_draft(cdir, recover_orphans=False)
                         if latest.get("paused"):
@@ -849,14 +938,24 @@ def start_batch_serial(
                         latest_p = next((x for x in latest["panels"] if x["id"] == p["id"]), None)
                         if latest_p is None or latest_p["status"] != "running":
                             break
+                        job_key = f"{cdir.resolve()}|{p['id']}"
+                        with _ACTIVE_LOCK:
+                            active_jid = _ACTIVE_JOBS.get(job_key)
+                        if active_jid is not None and active_jid != latest_p.get("job_id"):
+                            break
                         time.sleep(0.5)
                     if latest_p is None:
                         continue
+                if _fenced() or not (cdir / DRAFT_FILE).is_file():
+                    break
                 if latest_p["status"] in ("pending", "interrupted", "failed", "unknown"):
                     run_panel_job_sync(cdir, p["id"], adapter=adapter)
+        except FileNotFoundError:
+            return
         finally:
-            if _BATCH_THREADS.get(key) is ev:
-                _BATCH_THREADS.pop(key, None)
+            with _BATCH_LOCK:
+                if _BATCH_THREADS.get(key) is ev:
+                    _BATCH_THREADS.pop(key, None)
 
     threading.Thread(target=_worker, daemon=True).start()
     return {"started": True, "draft": draft}
@@ -864,34 +963,37 @@ def start_batch_serial(
 
 def pause_batch(cdir: Path) -> dict[str, Any]:
     key = str(cdir.resolve())
-    ev = _BATCH_THREADS.get(key)
-    if ev is not None:
-        ev.set()
-    draft = load_draft(cdir, recover_orphans=False)
-    draft["paused"] = True
-    return save_draft(cdir, draft, expected_revision=draft["revision"])
+    with _dir_lock(cdir):
+        with _BATCH_LOCK:
+            _BATCH_GENERATION[key] = _BATCH_GENERATION.get(key, 0) + 1
+            ev = _BATCH_THREADS.get(key)
+            if ev is not None:
+                ev.set()
+        draft = load_draft(cdir, recover_orphans=False)
+        draft["paused"] = True
+        return save_draft(cdir, draft, expected_revision=draft["revision"])
 
 
 def import_from_chapter(cdir: Path, novel_book_dir: Path, chapter: int) -> dict[str, Any]:
     """Seed 4 panel prompts from a linked novel chapter (first 4 non-empty paragraphs)."""
     prose_dir = novel_book_dir / "正文"
     target_file = None
-    if prose_dir.is_dir():
-        for fp in sorted(prose_dir.glob("*.md")):
-            m = re.search(r"第0*(\d+)章", fp.stem)
-            if m and int(m.group(1)) == int(chapter):
-                target_file = fp
-                break
+    for fp in _iter_chapter_files(prose_dir):
+        m = re.search(r"第0*(\d+)章", fp.stem)
+        if m and int(m.group(1)) == int(chapter):
+            target_file = fp
+            break
     if target_file is None:
         raise FileNotFoundError(f"找不到第 {chapter} 章正文")
     text = target_file.read_text(encoding="utf-8-sig", errors="replace")
     paras = [p.strip() for p in re.split(r"\n+", text) if p.strip() and not p.strip().startswith("#")]
-    draft = load_draft(cdir, recover_orphans=False)
-    for i, p in enumerate(draft["panels"]):
-        if i < len(paras):
-            snippet = paras[i][:120]
-            p["prompt"] = f"场景：{snippet}"
-    draft["mode"] = "novel-linked"
-    draft["linked_book"] = novel_book_dir.name
-    draft["linked_chapter"] = int(chapter)
-    return save_draft(cdir, draft, expected_revision=draft["revision"])
+    with _dir_lock(cdir):
+        draft = load_draft(cdir, recover_orphans=False)
+        for i, p in enumerate(draft["panels"]):
+            if i < len(paras):
+                snippet = paras[i][:120]
+                p["prompt"] = f"场景：{snippet}"
+        draft["mode"] = "novel-linked"
+        draft["linked_book"] = novel_book_dir.name
+        draft["linked_chapter"] = int(chapter)
+        return save_draft(cdir, draft, expected_revision=draft["revision"])
