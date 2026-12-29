@@ -2341,7 +2341,7 @@ export default {
     setPluginRest(ctx?.rest)
     ctx.registerMany([
       { area: ROUTES_AREA, id: 'page', data: { path: ROUTE }, title: '漫画台', render: () => jsx(ComicWorkbench, {}) },
-      { area: SIDEBAR_NAV_AREA, id: 'nav', data: { codicon: 'layout-grid', label: '漫画台', path: ROUTE } },
+      { area: SIDEBAR_NAV_AREA, id: 'nav', data: { codicon: 'dashboard', label: '漫画台', path: ROUTE } },
       {
         area: PALETTE_AREA,
         id: 'open',
