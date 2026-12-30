@@ -8,8 +8,6 @@ const BUNDLE_CODE = readFileSync(new URL('../desktop/plugin.js', import.meta.url
 
 function loadComicDesktop(bindings = {}) {
   const defaults = {
-    ROUTES_AREA: 'routes',
-    SIDEBAR_NAV_AREA: 'sidebar-nav',
     PALETTE_AREA: 'palette',
     host: {},
     useState: init => [typeof init === 'function' ? init() : init, () => {}],
@@ -25,7 +23,7 @@ function loadComicDesktop(bindings = {}) {
   const run = new Function(
     ...names,
     BUNDLE_CODE +
-      '\nreturn { plugin, ComicWorkbench, ComicStudio, api, setPluginRest, mergeServerDraftStatus, ' +
+      '\nreturn { plugin, ComicEmbeddedStudio, ComicStudio, api, setPluginRest, mergeServerDraftStatus, ' +
       'comicImageCacheKey, fitBubbleToText, renderComicToCanvas, getComicLayoutRects, ensureStyle, CSS, ' +
       'hakowireIcon, clampRelativeBubble, MAX_COMIC_IMAGE_CACHE, errorMessage };'
   )
@@ -78,16 +76,26 @@ test('desktop/src 每个模块可独立解析', () => {
   }
 })
 
-test('C1: export default id/name/register 与 ctx.registerMany 三类贡献 schema 符合 Hermes Desktop SDK', () => {
+test('C1: 无头扩展契约——不注册侧边栏/独立路由，仅注册命令面板与全局扩展并在 dispose 时清理', () => {
   const registered = []
   const navigated = []
+  const disposers = []
   const appendedStyles = []
+  const events = []
+  const removedStyles = []
+  const styleNode = { id: 'hakowire-comic-css', textContent: '', remove: () => removedStyles.push('hakowire-comic-css') }
+  let styleExists = false
+
+  delete globalThis.__HAKOWIRE_COMIC_EXTENSION__
+  delete globalThis.__HAKOWIRE_PENDING_VIEW__
+
   const { plugin } = loadComicDesktop({
     host: { navigate: p => navigated.push(p) },
+    window: { dispatchEvent: ev => events.push(ev) },
     document: {
-      getElementById: () => null,
-      createElement: () => ({ id: '', textContent: '' }),
-      head: { appendChild: el => appendedStyles.push(el) }
+      getElementById: id => (id === 'hakowire-comic-css' && styleExists ? styleNode : null),
+      createElement: () => styleNode,
+      head: { appendChild: el => { styleExists = true; appendedStyles.push(el) } }
     }
   })
 
@@ -97,50 +105,51 @@ test('C1: export default id/name/register 与 ctx.registerMany 三类贡献 sche
 
   plugin.register({
     rest: async () => ({}),
+    onDispose: fn => disposers.push(fn),
     registerMany(items) { registered.push(...items) }
   })
 
-  assert.equal(registered.length, 3)
-  const routeItem = registered.find(x => x.area === 'routes')
-  const navItem = registered.find(x => x.area === 'sidebar-nav')
-  const paletteItem = registered.find(x => x.area === 'palette')
+  // Headless: zero sidebar-nav and zero standalone routes; only palette shortcut
+  assert.equal(registered.filter(x => x.area === 'sidebar-nav').length, 0)
+  assert.equal(registered.filter(x => x.area === 'routes').length, 0)
+  assert.equal(registered.length, 1)
 
-  assert.ok(routeItem)
-  assert.deepEqual(routeItem.data, { path: '/hakowire-comic' })
-  assert.equal(typeof routeItem.title, 'string')
-  assert.equal(typeof routeItem.render, 'function')
-
-  assert.ok(navItem)
-  assert.equal(navItem.data.path, '/hakowire-comic')
-  assert.equal(typeof navItem.data.codicon, 'string')
-  assert.equal(typeof navItem.data.label, 'string')
-
-  assert.ok(paletteItem)
+  const paletteItem = registered[0]
+  assert.equal(paletteItem.area, 'palette')
   assert.equal(paletteItem.data.id, 'hakowire-comic.open')
   assert.ok(Array.isArray(paletteItem.data.keywords) && paletteItem.data.keywords.length > 0)
   assert.equal(typeof paletteItem.data.label, 'string')
-  assert.equal(typeof paletteItem.data.run, 'function')
   paletteItem.data.run()
-  assert.deepEqual(navigated, ['/hakowire-comic'])
+  assert.equal(globalThis.__HAKOWIRE_PENDING_VIEW__, 'comic')
+  assert.deepEqual(navigated, ['/hakowire'])
   assert.equal(appendedStyles[0]?.id, 'hakowire-comic-css')
+
+  const ext = globalThis.__HAKOWIRE_COMIC_EXTENSION__
+  assert.ok(ext && ext.id === 'hakowire-comic')
+  assert.equal(typeof ext.ComicStudio, 'function')
+  assert.equal(typeof ext.ensureStyle, 'function')
+  assert.ok(events.some(e => e.type === 'hakowire:comic-extension-change' && e.detail?.mounted === true))
+
+  // Dispose cleans up extension handle, style element, and notifies host
+  assert.equal(disposers.length, 1)
+  disposers[0]()
+  assert.equal(globalThis.__HAKOWIRE_COMIC_EXTENSION__, undefined)
+  assert.deepEqual(removedStyles, ['hakowire-comic-css'])
+  assert.ok(events.some(e => e.type === 'hakowire:comic-extension-change' && e.detail?.mounted === false))
+  delete globalThis.__HAKOWIRE_PENDING_VIEW__
 })
 
-test('C1: ComicWorkbench header 使用标准 .ink-* 类名且 CSS 严格隔离到 .ink-host[data-view="comic"]', () => {
-  const { ComicWorkbench, CSS } = loadComicDesktop({
+test('C1: ComicEmbeddedStudio 正确渲染 ComicStudio 且 CSS 严格隔离到 .ink-host[data-view="comic"]', () => {
+  const { ComicEmbeddedStudio, ComicStudio, CSS } = loadComicDesktop({
     document: { getElementById: () => ({ id: 'hakowire-comic-css' }) }
   })
-  const tree = ComicWorkbench()
-  assert.equal(tree.type, 'div')
-  assert.equal(tree.props.className, 'ink-host')
-  assert.equal(tree.props['data-view'], 'comic')
-
-  assert.equal(findNodes(tree, n => n.props?.className === 'ink-brandbar').length, 1)
-  assert.equal(findNodes(tree, n => n.props?.className === 'ink-logo').length, 1)
-  assert.equal(findNodes(tree, n => n.props?.className === 'ink-brandname').length, 1)
-  assert.equal(findNodes(tree, n => n.props?.className === 'ink-brandspacer').length, 1)
-  assert.ok(findNodes(tree, n => n.props?.className === 'ink-pane-toggle').length >= 2)
-  assert.equal(findNodes(tree, n => n.props?.className === 'ink-brandmark').length, 0)
-  assert.equal(findNodes(tree, n => n.props?.className === 'ink-pane-toggles').length, 0)
+  const tree = ComicEmbeddedStudio({ activeBook: '月港', books: ['月港', '雾城'], showSide: true, showInspector: false, refreshTick: 2 })
+  assert.equal(tree.type, ComicStudio)
+  assert.equal(tree.props.activeBook, '月港')
+  assert.deepEqual(tree.props.books, ['月港', '雾城'])
+  assert.equal(tree.props.showSide, true)
+  assert.equal(tree.props.showInspector, false)
+  assert.equal(tree.props.refreshTick, 2)
 
   // Every .ink-* rule in comic CSS must be scoped under .ink-host[data-view="comic"] so hakowire's .ink-host is never clobbered
   const cssStripped = CSS.replace(/\/\*[\s\S]*?\*\//g, '')

@@ -2,9 +2,9 @@
 
 **1.0.0** · Plugin ID `hakowire-comic` · MIT · [中文说明](README.md) · [Usage Guide (ZH)](docs/usage-guide.md) · [Security Policy](SECURITY.md) · [Changelog](CHANGELOG.md)
 
-**Hakowire Comic** is a standalone comic storyboard workbench plugin for Hermes Desktop with a built-in stateless multi-backend image adapter.
+**Hakowire Comic** is a **headless comic storyboard extension plugin** for Hermes Desktop (no separate sidebar entry) with a built-in stateless multi-backend image adapter. When enabled, it mounts inside the **Hakowire** workbench via the top **写作 / 漫画** switcher.
 
-> **Companion Plugin**: [Hakowire Novel Workbench](https://github.com/IS77488/hakowire) (long-form novel writing, outline, and world-building studio). Both plugins are completely independent; when installed in the same `HERMES_PROFILE`, Hakowire Comic can optionally **read** novel chapters for one-click storyboard import and jump back to `/hakowire`.
+> **Companion Plugin**: [Hakowire Novel Workbench](https://github.com/IS77488/hakowire) (long-form novel writing, outline, and world-building studio providing the unified `/hakowire` sidebar entry). Both plugins remain separate repositories; when installed in the same `HERMES_PROFILE`, Hakowire Comic can optionally **read** novel chapters for one-click storyboard import.
 
 ![Hakowire Comic Workbench](assets/screenshot-comic.png)
 
@@ -20,7 +20,7 @@
 
 ## Quick Start
 
-1. Open **漫画台** from the Hermes Desktop sidebar (or run `/comic`).
+1. Enable both **Hakowire** and **Hakowire Comic**, open **写作台** from the Hermes Desktop sidebar, and switch to **漫画** in the top bar (or run `/comic`).
 2. Click **+ 新建** to create a project (optionally assign a series/folder).
 3. Enter a panel prompt, pick a backend/model (`mock` requires no setup), and click **生成此格** or **逐格生成**.
 4. Add and arrange speech bubbles on the canvas, then click **导出 PNG**.

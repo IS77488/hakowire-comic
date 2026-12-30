@@ -7,10 +7,31 @@ function ensureStyle() {
   document.head.appendChild(el)
 }
 
-function ComicWorkbench() {
-  const [showSide, setShowSide] = useState(true)
-  const [showInspector, setShowInspector] = useState(true)
-  const [comicCtx, setComicCtx] = useState(null)
+function removeStyle() {
+  if (typeof document === 'undefined') return
+  const el = document.getElementById(STYLE_ID)
+  if (el && typeof el.remove === 'function') el.remove()
+}
+
+function emitExtensionEvent(name, detail) {
+  try {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function') {
+      const ev = typeof CustomEvent === 'function'
+        ? new CustomEvent(name, { detail })
+        : { type: name, detail }
+      window.dispatchEvent(ev)
+    }
+  } catch { /* non-browser test environment */ }
+}
+
+function ComicEmbeddedStudio({
+  activeBook = '',
+  books = [],
+  onContextChange,
+  showSide = true,
+  showInspector = true,
+  refreshTick = 0
+} = {}) {
   const [novelCatalog, setNovelCatalog] = useState([])
 
   useEffect(() => {
@@ -25,62 +46,26 @@ function ComicWorkbench() {
     return () => { alive = false }
   }, [])
 
-  return jsxs('div', {
-    className: 'ink-host',
-    'data-view': 'comic',
-    children: [
-      jsxs('header', {
-        className: 'ink-brandbar',
-        children: [
-          jsx('span', { className: 'ink-logo', children: hakowireIcon('comic', 16) }),
-          jsxs('span', {
-            className: 'ink-brandname',
-            children: [
-              jsx('b', { children: 'Hakowire Comic' }),
-              jsx('i', { children: '漫画分镜工作台' })
-            ]
-          }),
-          comicCtx?.title
-            ? jsx('span', {
-                className: 'ink-brandstatus',
-                children: `${comicCtx.title} · ${comicCtx.layout === 'grid-2x2' ? '四格' : '条漫'}`
-              })
-            : null,
-          jsx('span', { className: 'ink-brandspacer' }),
-          comicCtx?.linked_book
-            ? jsxs('button', {
-                type: 'button',
-                className: 'ink-pane-toggle',
-                title: `跳回小说写作台《${comicCtx.linked_book}》`,
-                onClick: () => host?.navigate?.('/hakowire'),
-                children: [hakowireIcon('book', 14), '打开小说台']
-              })
-            : null,
-          jsxs('button', {
-            type: 'button',
-            className: 'ink-pane-toggle',
-            'aria-pressed': showSide,
-            onClick: () => setShowSide(v => !v),
-            children: [hakowireIcon('files', 14), '项目']
-          }),
-          jsxs('button', {
-            type: 'button',
-            className: 'ink-pane-toggle',
-            'aria-pressed': showInspector,
-            onClick: () => setShowInspector(v => !v),
-            children: [hakowireIcon('sliders', 14), '属性']
-          })
-        ]
-      }),
-      jsx(ComicStudio, {
-        activeBook: '',
-        books: novelCatalog.map(b => b.name),
-        novelCatalog,
-        onContextChange: setComicCtx,
-        showSide,
-        showInspector
-      })
-    ]
+  const mergedBooks = useMemo(() => {
+    const seen = new Set()
+    const out = []
+    for (const item of [...(Array.isArray(books) ? books : []), ...novelCatalog.map(b => b?.name)]) {
+      const name = String(item || '').trim()
+      if (!name || seen.has(name)) continue
+      seen.add(name)
+      out.push(name)
+    }
+    return out
+  }, [books, novelCatalog])
+
+  return jsx(ComicStudio, {
+    activeBook,
+    books: mergedBooks,
+    novelCatalog,
+    onContextChange,
+    showSide,
+    showInspector,
+    refreshTick
   })
 }
 
@@ -90,17 +75,37 @@ export default {
   register(ctx) {
     ensureStyle()
     setPluginRest(ctx?.rest)
+
+    const ext = {
+      id: PANE_ID,
+      version: '1.0.0',
+      ComicStudio: ComicEmbeddedStudio,
+      ensureStyle
+    }
+    globalThis.__HAKOWIRE_COMIC_EXTENSION__ = ext
+    emitExtensionEvent('hakowire:comic-extension-change', { mounted: true })
+
+    ctx?.onDispose?.(() => {
+      if (globalThis.__HAKOWIRE_COMIC_EXTENSION__?.id === PANE_ID) {
+        delete globalThis.__HAKOWIRE_COMIC_EXTENSION__
+      }
+      removeStyle()
+      emitExtensionEvent('hakowire:comic-extension-change', { mounted: false })
+    })
+
     ctx.registerMany([
-      { area: ROUTES_AREA, id: 'page', data: { path: ROUTE }, title: '漫画台', render: () => jsx(ComicWorkbench, {}) },
-      { area: SIDEBAR_NAV_AREA, id: 'nav', data: { codicon: 'dashboard', label: '漫画台', path: ROUTE } },
       {
         area: PALETTE_AREA,
         id: 'open',
         data: {
           id: 'hakowire-comic.open',
           keywords: ['hakowire', 'comic', '漫画', '分镜', 'storyboard', '4koma'],
-          label: '打开 Hakowire 漫画台',
-          run: () => host.navigate(ROUTE)
+          label: '打开 Hakowire 漫画视图',
+          run: () => {
+            globalThis.__HAKOWIRE_PENDING_VIEW__ = 'comic'
+            emitExtensionEvent('hakowire:open-comic', {})
+            host.navigate('/hakowire')
+          }
         }
       }
     ])

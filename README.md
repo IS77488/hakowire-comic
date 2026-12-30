@@ -2,9 +2,9 @@
 
 **1.0.0** · 插件 ID `hakowire-comic` · MIT · [英文说明](README.en.md) · [详细使用手册](docs/usage-guide.md) · [安全策略](SECURITY.md) · [更新日志](CHANGELOG.md)
 
-**Hakowire Comic** 是面向 Hermes Desktop 的独立漫画分镜工作台插件，内置无状态多后端视觉适配器，零多余依赖、默认开箱即用。
+**Hakowire Comic** 是面向 Hermes Desktop 的**无头漫画分镜扩展插件**（不占独立侧边栏入口），内置无状态多后端视觉适配器；启用后自动挂载到 **Hakowire 写作台** 内部，通过顶部「写作 / 漫画」一键切换。
 
-> **配套插件**：[Hakowire 小说写作台](https://github.com/IS77488/hakowire)（长篇写作、大纲与世界观工作台）。两者完全独立、零强依赖；同 profile 安装后可**只读**导入小说章节到分镜提示词，并在顶部一键跳回 `/hakowire`。
+> **配套插件**：[Hakowire 小说写作台](https://github.com/IS77488/hakowire)（长篇写作、大纲与世界观工作台，提供统一侧边栏入口 `/hakowire`）。两者代码与仓库完全独立；同 profile 安装后可**只读**导入小说章节到分镜提示词，并在写作台底部复用常驻对话栏。
 
 ![Hakowire Comic Workbench](assets/screenshot-comic.png)
 
@@ -20,7 +20,7 @@
 
 ## 快速开始
 
-1. 在 Hermes Desktop 侧边栏打开 **漫画台**（或命令面板执行 `打开 Hakowire 漫画台` / 输入 `/comic`）。
+1. 确保同时启用 **Hakowire** 与 **Hakowire Comic**，在 Hermes Desktop 侧边栏打开 **写作台**，点击顶部 **「漫画」** 切换进入（或命令面板执行 `打开 Hakowire 漫画视图` / 输入 `/comic`）。
 2. 点击左侧 **「+ 新建」** 创建第一个漫画项目（可选填写「系列 / 文件夹」）。
 3. 在右侧属性栏填写画面提示词、选择生图后端与模型（零成本测试选 `mock`），点击 **「生成此格」** 或工具栏 **「逐格生成」**。
 4. 生成完成后点击 **「添加气泡」**，在画布上拖拽排版或点「自适应大小」，最后点击 **「导出 PNG」**。

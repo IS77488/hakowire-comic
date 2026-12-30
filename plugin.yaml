@@ -1,6 +1,6 @@
 name: hakowire-comic
 version: "1.0.0"
-description: "Hakowire Comic：独立漫画分镜工作台。支持 2×2 四格 / 1×N 条漫 Canvas 排版、系列文件夹收纳、可拖拽尾尖与缩放气泡、本地/云端生图后端接入及异步队列。"
+description: "Hakowire Comic：无头漫画分镜扩展插件（不占独立侧边栏入口；启用后在 Hakowire 写作台内通过「写作 / 漫画」切换）。支持 2×2 四格 / 1×N 条漫 Canvas 排版、系列文件夹收纳、可拖拽尾尖与缩放气泡、本地/云端生图后端接入及异步队列。"
 author: IS77488
 license: MIT
 manifest_version: 2
